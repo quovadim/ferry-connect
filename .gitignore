@@ -1,0 +1,10 @@
+.env*
+*.der
+*.pem
+*.key
+*.tmp
+node_modules/
+agents/
+stream/
+.DS_Store
+*.log
