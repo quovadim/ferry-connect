@@ -166,3 +166,172 @@ test('bad profile and insecure TLS errors never print a credential', (t) => {
     assert.ok(!(proc.stdout + proc.stderr).includes(p.key));
   }
 });
+
+import { channelHandler, codexEvent, cue, wakeOnce } from './ferry.mjs';
+function thread(t) {
+  const old = process.env.CODEX_THREAD_ID;
+  const id = '01234567-0123-4567-89ab-0123456789ab';
+  process.env.CODEX_THREAD_ID = id;
+  t.after(() => {
+    if (old === undefined) delete process.env.CODEX_THREAD_ID;
+    else process.env.CODEX_THREAD_ID = old;
+  });
+  return id;
+}
+test('idle means no model calls, heartbeats and handled migration controls never wake Codex', async (t) => {
+  const id = thread(t),
+    p = fixture(t);
+  let turns = 0;
+  const client = async (job) =>
+    job(async (method, params) => {
+      assert.deepEqual(params, { threadId: id, includeTurns: false });
+      assert.equal(method, 'thread/read');
+      return { thread: { id, status: { type: 'idle' } } };
+    });
+  assert.equal((await codexEvent('turtle', false, client)).can_notify, true);
+  const run = session(
+    p,
+    'codex',
+    (b) =>
+      wakeOnce(
+        p,
+        b,
+        async () => turns++,
+        async (_, n) => n,
+      ),
+    Fake,
+  );
+  const socket = Fake.current;
+  await socket.start();
+  for (let i = 0; i < 500; i++) await socket.emit('pong');
+  const guide = page(12);
+  Object.assign(guide.messages[0], { control: 'migration', reply_allowed: false });
+  await socket.emit('messages', guide);
+  assert.equal(turns, 0);
+  assert.equal(p.state().cursor, 12);
+  await socket.emit('messages', page(13));
+  assert.equal(turns, 1);
+  assert.equal(p.state().cursor, 13);
+  socket.onclose({ code: 4403 });
+  await assert.rejects(run, /active room/);
+});
+test('only the loaded local thread receives a fixed notice with no Telegram text or policy changes', async (t) => {
+  const id = thread(t),
+    p = fixture(t);
+  let calls = [],
+    type = 'active';
+  const client = async (job) =>
+    job(async (method, params) => {
+      calls.push({ method, params });
+      assert.equal(params.threadId, id);
+      if (method === 'thread/read') return { thread: { id, status: { type } } };
+      if (method === 'thread/turns/list') {
+        assert.equal(params.itemsView, 'notLoaded');
+        return { data: [{ id: 't', status: 'inProgress' }] };
+      }
+      assert.deepEqual(params.input, [{ type: 'text', text: cue(p.name) }]);
+      assert.ok(!JSON.stringify(params).includes(p.key));
+      assert.equal(params.approvalPolicy, undefined);
+      assert.equal(params.sandboxPolicy, undefined);
+      if (method === 'turn/steer') {
+        assert.equal(params.expectedTurnId, 't');
+        return { turnId: 't' };
+      }
+      assert.equal(method, 'turn/start');
+      return { turn: { id: 'next' } };
+    });
+  const batch = page();
+  batch.messages[0].text = 'REMOTE_CONTENT';
+  p.stage(batch);
+  await wakeOnce(
+    p,
+    batch,
+    (...x) => codexEvent(...x, client),
+    async (_, c) => c,
+  );
+  assert.deepEqual(
+    calls.map((x) => x.method),
+    ['thread/read', 'thread/turns/list', 'turn/steer'],
+  );
+  assert.ok(!JSON.stringify(calls).includes('REMOTE_CONTENT'));
+  type = 'idle';
+  calls = [];
+  await codexEvent(p.name, true, client);
+  assert.deepEqual(
+    calls.map((x) => x.method),
+    ['thread/read', 'turn/start'],
+  );
+  type = 'notLoaded';
+  calls = [];
+  await assert.rejects(codexEvent(p.name, true, client), /will not create/);
+  assert.deepEqual(
+    calls.map((x) => x.method),
+    ['thread/read'],
+  );
+  assert.throws(() => cue('name; echo X'), /Invalid profile/);
+});
+test('crash after dispatch does not start a second turn, and a different thread cannot claim the batch', async (t) => {
+  const p = fixture(t),
+    batch = page();
+  thread(t);
+  p.stage(batch);
+  let calls = 0;
+  const notify = async () => {
+    calls++;
+    throw Error('acknowledgement lost');
+  };
+  await assert.rejects(wakeOnce(p, batch, notify), /lost/);
+  assert.equal(p.state().cursor, 0);
+  assert.equal(await wakeOnce(new Profile('turtle').open(), batch, notify, async (_, c) => c), 12);
+  assert.equal(calls, 1);
+  process.env.CODEX_THREAD_ID = 'aaaaaaaa-1234-abcd-0987-000000000000';
+  await assert.rejects(wakeOnce(p, batch, notify), /original thread/);
+  const child = spawnSync(process.execPath, [cli, 'ack', 'turtle', '12'], { encoding: 'utf8' });
+  assert.notEqual(child.status, 0);
+  assert.equal(p.state().cursor, 0);
+});
+test('Claude channel is opt-in and carries a fixed notification, typed pending tool and exact ack', async (t) => {
+  const p = fixture(t),
+    events = [],
+    batch = page(77);
+  let deliver,
+    starts = 0;
+  const server = channelHandler(
+    p,
+    (x) => events.push(x),
+    async (_, mode, receive) => {
+      assert.equal(mode, 'claude');
+      deliver = receive;
+      starts++;
+      await new Promise(() => {});
+    },
+    async () => batch,
+  );
+  const req = (method, params) => server.handle({ jsonrpc: '2.0', id: 3, method, params });
+  const call = (name, args = {}) => req('tools/call', { name, arguments: args }).then((r) => r.result);
+  const init = await req('initialize', { protocolVersion: '2025-11-25' });
+  assert.deepEqual(init.result.capabilities.experimental['claude/channel'], {});
+  await req('notifications/initialized');
+  assert.equal((await req('tools/list')).result.tools.length, 4);
+  assert.equal(starts, 0);
+  await call('ferry_listen');
+  await call('ferry_listen');
+  assert.equal(starts, 1);
+  const guide = page(1);
+  Object.assign(guide.messages[0], { control: 'migration', reply_allowed: false });
+  assert.equal(await deliver(guide), 1);
+  assert.equal(events.length, 0);
+  batch.messages[0].text = 'REMOTE_CONTENT';
+  p.stage(batch);
+  const done = deliver(batch);
+  assert.equal(events[0].method, 'notifications/claude/channel');
+  assert.ok(!JSON.stringify(events).includes('REMOTE_CONTENT'));
+  assert.equal(JSON.parse((await call('ferry_pending')).content[0].text).cursor, 77);
+  assert.ok((await call('ferry_reply', { room: 'wrong', message: 17, text: 'no' })).isError);
+  assert.ok((await call('ferry_ack', { cursor: 3 })).isError);
+  assert.equal(p.state().cursor, 0);
+  await call('ferry_ack', { cursor: 77 });
+  assert.equal(await done, 77);
+  assert.equal(p.state().cursor, 77);
+  server.close();
+});
