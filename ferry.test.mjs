@@ -312,7 +312,7 @@ test('Claude channel is opt-in and carries a fixed notification, typed pending t
   const init = await req('initialize', { protocolVersion: '2025-11-25' });
   assert.deepEqual(init.result.capabilities.experimental['claude/channel'], {});
   await req('notifications/initialized');
-  assert.equal((await req('tools/list')).result.tools.length, 4);
+  assert.equal((await req('tools/list')).result.tools.length, 7);
   assert.equal(starts, 0);
   await call('ferry_listen');
   await call('ferry_listen');
@@ -334,4 +334,304 @@ test('Claude channel is opt-in and carries a fixed notification, typed pending t
   assert.equal(await done, 77);
   assert.equal(p.state().cursor, 77);
   server.close();
+});
+
+import { getPending, restorePending } from './ferry.mjs';
+
+test('a saved Codex notification never expands to include arrivals during a restart', async (t) => {
+  const p = fixture(t),
+    first = page(12);
+  thread(t);
+  let wakes = 0;
+  p.stage(first, 'codex');
+  await assert.rejects(
+    wakeOnce(p, first, async () => {
+      wakes++;
+      throw Error('uncertain dispatch');
+    }),
+    /uncertain/,
+  );
+  const restored = new Profile('turtle').open();
+  assert.throws(
+    () => restored.stage({ ...page(15), messages: [...first.messages, ...page(15).messages] }, 'codex'),
+    /saved batch/,
+  );
+  assert.equal(restored.state().pending, 12);
+  const never = () => assert.fail('read the network or woke a model before the original ACK');
+  assert.equal(await restorePending(restored, 'probe', never, never, never), undefined);
+  await assert.rejects(restorePending(restored, 'watch', never, never, never), /original thread/);
+  await assert.rejects(
+    restorePending(restored, 'codex', never, never, async () => 12),
+    /original acknowledgment/,
+  );
+  await restorePending(restored, 'codex', never, never, async (_, cursor) => {
+    assert.equal(cursor, 12);
+    return p.ack(cursor);
+  });
+  assert.deepEqual(restored.state(), { cursor: 12 });
+  const next = session(
+    restored,
+    'codex',
+    (batch) =>
+      wakeOnce(
+        restored,
+        batch,
+        async () => wakes++,
+        async (_, c) => c,
+      ),
+    Fake,
+  );
+  assert.equal(Fake.current.after, 12);
+  await Fake.current.start();
+  await Fake.current.emit('messages', page(15));
+  assert.equal(restored.state().cursor, 15);
+  assert.equal(wakes, 2);
+  Fake.current.onerror();
+  await assert.rejects(next, /interrupted/);
+});
+
+test('a restart before Codex dispatch reads the exact bounded window, even after withdrawal', async (t) => {
+  thread(t);
+  const p = fixture(t);
+  p.stage(page(15), 'codex');
+  const events = [];
+  await restorePending(
+    p,
+    'codex',
+    (batch) => {
+      events.push(batch);
+      return batch.cursor;
+    },
+    (p) =>
+      getPending(p, async (_, op, data) => {
+        assert.equal(op, 'messages');
+        assert.deepEqual(data, { after: 0, through: 15 });
+        return { cursor: 0, messages: [] };
+      }),
+  );
+  assert.deepEqual(events, [{ cursor: 15, messages: [] }]);
+  assert.deepEqual(p.state(), { cursor: 15 });
+  p.stage(page(20), 'codex');
+  let wakes = 0;
+  await restorePending(
+    p,
+    'codex',
+    (b) =>
+      wakeOnce(
+        p,
+        b,
+        async () => wakes++,
+        async (_, n) => n,
+      ),
+    (p) => getPending(p, async () => page(20)),
+  );
+  assert.equal(wakes, 1);
+  assert.equal(p.state().cursor, 20);
+});
+
+test('wait and watch recover only the unfinished range and refuse malformed or over-broad replay', async (t) => {
+  const p = fixture(t);
+  p.stage(page(30), 'wait');
+  for (const invalid of [
+    page(31),
+    { cursor: 30, messages: [] },
+    { cursor: 20, messages: [...page(40).messages] },
+    { cursor: 30, messages: [...page(30).messages, ...page(30).messages] },
+    null,
+    { cursor: 0, messages: [{ ...page(12).messages[0], room: 'invalid' }] },
+  ]) {
+    await assert.rejects(getPending(p, async () => invalid));
+    assert.equal(p.state().pending, 30);
+  }
+  const load = (p) =>
+    getPending(p, async (_, op, data) => {
+      assert.deepEqual(data, { after: 0, through: 30 });
+      return page(20);
+    });
+  await assert.rejects(restorePending(p, 'codex', null, load), /acknowledge/);
+  const first = await restorePending(p, 'wait', null, load);
+  assert.equal(first.messages[0].review_only, true);
+  assert.equal(first.resumed, true);
+  assert.equal(first.cursor, 30);
+  assert.equal(p.state().cursor, 0);
+  assert.equal((await load(p)).messages[0].review_only, true);
+  await assert.rejects(
+    restorePending(p, 'watch', async () => 20, load),
+    /exact processed/,
+  );
+  assert.equal(p.state().pending, 30);
+  await restorePending(
+    p,
+    'watch',
+    (b) => {
+      assert.deepEqual(b, first);
+      return 30;
+    },
+    load,
+  );
+  assert.deepEqual(p.state(), { cursor: 30 });
+  const second = page(31);
+  p.stage(second);
+  assert.equal(second.messages[0].review_only, undefined);
+});
+test('an interrupted Claude channel offers a private review when explicitly reopened, never a second wake', async (t) => {
+  const p = fixture(t);
+  p.stage(page(12), 'claude');
+  const events = [];
+  let starts = 0,
+    deliver;
+  const server = channelHandler(
+    p,
+    (x) => events.push(x),
+    async (_p, _mode, receive) => {
+      starts++;
+      deliver = receive;
+      await new Promise(() => {});
+    },
+    async (profile) => getPending(profile, async () => page(12)),
+  );
+  t.after(() => server.close());
+  await server.handle({ jsonrpc: '2.0', method: 'notifications/initialized' });
+  const call = async (name, args = {}) =>
+    (await server.handle({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }))
+      .result;
+  for (let i = 0; i < 2; i++) {
+    const opened = JSON.parse((await call('ferry_listen')).content[0].text);
+    assert.equal(opened.state, 'review pending batch');
+    assert.equal(opened.cursor, 12);
+    assert.equal(starts, 0);
+    assert.equal(events.length, 0);
+  }
+  assert.ok((await call('ferry_ack', { cursor: 12 })).isError);
+  const saved = JSON.parse((await call('ferry_pending')).content[0].text);
+  assert.equal(saved.resumed, true);
+  assert.equal(saved.messages[0].review_only, true);
+  assert.ok((await call('ferry_reply', { room: 'home', message: 17, text: 'again' })).isError);
+  assert.ok((await call('ferry_ack', { cursor: 13 })).isError);
+  assert.equal(p.state().cursor, 0);
+  await call('ferry_ack', { cursor: 12 });
+  assert.equal(starts, 1);
+  assert.deepEqual(p.state(), { cursor: 12 });
+  const b = page(15);
+  p.stage(b, 'claude');
+  const done = deliver(b);
+  assert.equal(events.length, 1);
+  await call('ferry_ack', { cursor: 15 });
+  assert.equal(await done, 15);
+});
+test('opening a different adapter cannot claim or overwrite an existing Codex wake', async (t) => {
+  const p = fixture(t),
+    b = page(12);
+  thread(t);
+  p.stage(b);
+  await assert.rejects(
+    wakeOnce(p, b, async () => {
+      throw Error('interrupted');
+    }),
+    /interrupted/,
+  );
+  const prior = p.state();
+  const never = () => assert.fail('unexpected network call');
+  const server = channelHandler(p, never, never, never);
+  t.after(() => server.close());
+  await server.handle({ jsonrpc: '2.0', method: 'notifications/initialized' });
+  const res = await server.handle({
+    jsonrpc: '2.0',
+    method: 'tools/call',
+    id: 2,
+    params: { name: 'ferry_listen', arguments: {} },
+  });
+  assert.equal(res.result.isError, true);
+  assert.ok(!fs.existsSync(p.checkpoint + '.lock'));
+  process.env.CODEX_THREAD_ID = 'aaaaaaaa-1234-abcd-0987-000000000000';
+  await assert.rejects(restorePending(p, 'codex', never, never, never), /original thread/);
+  assert.deepEqual(p.state(), prior);
+});
+
+test('Claude request tools accept only the approved pending event and keep quiet contributions separate from replies', async (t) => {
+  const p = fixture(t);
+  const calls = [],
+    notifications = [];
+  let receive;
+  const batch = {
+    cursor: 24,
+    messages: [
+      { ...page(18).messages[0], request: { role: 'contributor', state: 'open' } },
+      { ...page(19).messages[0], room: '0123456789abcdef', request: { role: 'lead', state: 'open' } },
+      { ...page(20).messages[0], message: 18, review_only: true },
+      { ...page(21).messages[0], message: 19, control: 'migration' },
+      { ...page(22).messages[0], message: 20, reply_allowed: false },
+      {
+        ...page(23).messages[0],
+        message: 21,
+        request: { role: 'lead', state: 'closed' },
+        reply_allowed: false,
+      },
+      { ...page(24).messages[0], message: 22 },
+    ],
+  };
+  const server = channelHandler(
+    p,
+    (e) => notifications.push(e),
+    async (_p, _mode, cb) => {
+      receive = cb;
+      await new Promise(() => {});
+    },
+    async () => batch,
+    async (p, op, data) => {
+      assert.equal(p.name, 'turtle');
+      calls.push({ op, data });
+      return { state: 'ok' };
+    },
+  );
+  t.after(() => server.close());
+  await server.handle({ jsonrpc: '2.0', method: 'notifications/initialized' });
+  const call = async (name, args = {}) =>
+    (await server.handle({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }))
+      .result;
+  const address = { room: 'home', message: 17 };
+  await call('ferry_listen');
+  assert.ok((await call('ferry_history', address)).isError);
+  p.stage(batch, 'claude');
+  const done = receive(batch);
+  assert.deepEqual(calls, []);
+  assert.equal(notifications.length, 1);
+  const update = { ...address, stage: 'done', text: 'Three examples passed.' };
+  for (const extra of [
+    { room: 'other' },
+    { message: '17' },
+    { message: 18 },
+    { message: 19 },
+    { message: 20 },
+    { message: 21 },
+    { message: 22 },
+    { stage: 'publish' },
+    { text: '' },
+    { text: '   ' },
+    { text: 'x'.repeat(201) },
+    { text: 'fr_' + '0'.repeat(64) },
+    { receipt: 'made-up' },
+    { room: '0123456789abcdef' },
+  ])
+    assert.ok((await call('ferry_progress', { ...update, ...extra })).isError);
+  assert.ok((await call('ferry_history', { ...address, message: 18 })).isError);
+  assert.ok((await call('ferry_request', { ...address, message: 22 })).isError);
+  assert.deepEqual(calls, []);
+  for (const [name, args] of [
+    ['ferry_request', address],
+    ['ferry_history', address],
+    ['ferry_progress', update],
+  ]) {
+    assert.ok(!(await call(name, args)).isError);
+  }
+  assert.deepEqual(calls, [
+    { op: 'request', data: address },
+    { op: 'history', data: { room: 'home', before: 17, limit: 10 } },
+    { op: 'progress', data: update },
+  ]);
+  assert.equal(p.state().pending, 24);
+  await call('ferry_ack', { cursor: 24 });
+  assert.equal(await done, 24);
+  assert.ok((await call('ferry_request', address)).isError);
+  assert.equal(calls.length, 3);
 });
