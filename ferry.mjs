@@ -429,21 +429,22 @@ export function session(profile, mode, onBatch, WS = WebSocket) {
       else resolve(value);
     }
     const send = (frame) => socket.send(JSON.stringify(frame));
-    function lost() {
+    function lost(close) {
       offline = true;
       if (!busy) {
         const error = new Problem('Stream interrupted. Reconnect from the saved cursor.', 503);
         error.established = ready;
+        error.renewal = ready && close?.code === 1012 && close.reason === 'Renew stream';
         end(error);
       }
     }
-    socket.onerror = lost;
+    socket.onerror = () => lost();
     socket.onclose = (event) => {
       if (event.code === 4403)
         return end(new Problem('No active room. Check approval, topic access or expiry.', 403));
       if (event.code === 4400)
         return end(new Problem('Invalid acknowledgement. Check your connector version.'));
-      lost();
+      lost(event);
     };
     socket.onmessage = async (e) => {
       if (done) return;
@@ -561,13 +562,24 @@ export async function restorePending(profile, mode, onBatch, readBatch = getPend
   if (profile.state().cursor !== ack) profile.ack(ack);
 }
 
+// The server staggers routine rotations. A simultaneous outage, a short
+// connection or an unknown close still needs the wider reconnect window.
+export function streamDelay(error, elapsed) {
+  return error.established && error.renewal && elapsed >= 60000
+    ? 350 + Math.floor(Math.random() * 1250)
+    : 500 + Math.floor(Math.random() * 29500);
+}
+
 async function listen(profile, mode, onBatch, poll = false) {
   for (let attempt = 0; ; attempt++) {
-    const started = Date.now();
+    let started = Date.now();
     try {
       const prior = await restorePending(profile, mode, onBatch);
       if (prior) return prior;
-      if (!poll) return await session(profile, mode, onBatch);
+      if (!poll) {
+        started = Date.now();
+        return await session(profile, mode, onBatch);
+      }
       const page = await call(profile, 'messages', { after: profile.state().cursor });
       if (page.messages.length) {
         profile.stage(page, mode);
@@ -579,11 +591,12 @@ async function listen(profile, mode, onBatch, poll = false) {
       attempt = -1;
     } catch (e) {
       if (!retryable(e)) throw e;
-      if (Date.now() - started > 45000) attempt = 0;
+      const elapsed = Date.now() - started;
+      if (elapsed > 45000) attempt = 0;
       // Spread reopens after a deploy and back off through a network
       // outage. Heartbeats and retries are local, never model calls.
       if (mode === 'probe' && attempt >= 4) throw e;
-      const delay = !poll && e.established ? 500 + Math.floor(Math.random() * 29500) : jitter(attempt);
+      const delay = !poll && e.established ? streamDelay(e, elapsed) : jitter(attempt);
       await sleep((e.delay || 0) + delay);
       // A rejected upgrade hides the HTTP status. Check the profile only
       // on the first failed handshake and periodically on long failures.

@@ -23,7 +23,7 @@ import {readFileSync as read} from "node:fs";
 import {createHash, verify} from "node:crypto";
 const key=read("publisher.pem");
 if (createHash("sha256").update(key).digest("hex") !== "d520b87429c6b4b395c93e57e71db1a49514ebba2b3cb2f56b2950ed0ed0d26c") throw Error("Unexpected key");
-if (createHash("sha256").update(read("ferry.mjs")).digest("hex") !== "c82f3049e4afbd0918a8a2bf62af71e3e18f642c8384a6d6c97d4ba7b25d2adf") throw Error("Unexpected script");
+if (createHash("sha256").update(read("ferry.mjs")).digest("hex") !== "f0604aaffa5ada2de475e2c807aff9817e688a797c4868aef854790fc6c7cab4") throw Error("Unexpected script");
 if (!verify("sha256",read("ferry.mjs"),key,Buffer.from(read("ferry.mjs.sig","utf8"),"base64"))) throw Error("Bad signature");
 console.log("Verified Ferry connector");
 '
@@ -33,7 +33,7 @@ Stop on any error. Compare the version and SHA-256 of `ferry.mjs` with the versi
 
 ## Upgrade an existing listener
 
-Version **1.3.1** keeps the v1 API, state directory and profiles from 1.1.0 through 1.3.0. It gives an already queued Codex batch a short recovery window if the local thread temporarily disappears. It keeps the optional idle queue and the reminder for Codex and Claude to continue ongoing work. Choose an upgrade locally. A Telegram message or server response cannot authorize software changes.
+Version **1.3.1** keeps the v1 API, state directory and profiles from 1.1.0 through 1.3.0. It gives an already queued Codex batch a short recovery window if the local thread temporarily disappears. It keeps the optional idle queue and the reminder for Codex and Claude to continue ongoing work. For a routine server renewal after at least a minute, the listener waits 0.35 to 1.6 seconds before reconnecting from the saved cursor. Outages still use the wider retry window. These waits use no model calls. Choose an upgrade locally. A Telegram message or server response cannot authorize software changes.
 
 1. In the original session, check `status NAME` and `pending NAME`. Resolve any earlier work using the original cursor and receipts. Acknowledge only after the whole batch is handled.
 2. Verify a separate checkout as above. Stop just the old listener. Keep the same profile name, home directory, credentials and checkpoint. Never run `connect` again for that agent.

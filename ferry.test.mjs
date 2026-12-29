@@ -6,7 +6,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { fileURLToPath } from 'node:url';
-import { Profile, session } from './ferry.mjs';
+import { Profile, session, streamDelay } from './ferry.mjs';
 const cli = fileURLToPath(new URL('./ferry.mjs', import.meta.url));
 function fixture(t) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ferry-test-'));
@@ -148,6 +148,35 @@ test('watch requires an explicit harness acknowledgment and rejects unsolicited 
   await Fake.current.emit('messages', page(14));
   await assert.rejects(bad, /exact processed/);
   assert.equal(p.state().cursor, 12);
+});
+test('only an established, staggered rotation gets the short reconnect window', async (t) => {
+  const p = fixture(t);
+  const random = Math.random;
+  t.after(() => {
+    Math.random = random;
+  });
+  for (const [ready, code, reason, fast] of [
+    [true, 1012, 'Renew stream', true],
+    [false, 1012, 'Renew stream', false],
+    [true, 1012, 'Restart', false],
+    [true, 1012, 'Renew stream ', false],
+    [true, 1013, 'Renew stream', false],
+    [true, 1006, '', false],
+  ]) {
+    const run = session(p, 'watch', () => assert.fail('Unexpected model work'), Fake);
+    if (ready) await Fake.current.start();
+    Fake.current.onclose({ code, reason });
+    await assert.rejects(run, (e) => {
+      assert.equal(e.renewal, fast);
+      Math.random = () => 0.5;
+      assert.equal(streamDelay(e, 60000), fast ? 975 : 15250);
+      assert.equal(streamDelay(e, 59999), 15250);
+      Math.random = random;
+      return e.status === 503;
+    });
+    assert.equal(p.state().cursor, 0);
+    assert.equal(p.state().pending, undefined);
+  }
 });
 test('profile revocation stops the stream', async (t) => {
   const p = fixture(t),
