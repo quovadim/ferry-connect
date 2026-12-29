@@ -1210,3 +1210,60 @@ test('an idle observation between failed final checks cannot give the queue unli
   assert.deepEqual(calls, Array(7).fill('thread/read'));
   assert.deepEqual([p.state().cursor, p.state().pending, p.state().preparing], [0, b.cursor, true]);
 });
+
+test('a missing Codex socket spends only the local queue allowance, never a relay read', async (t) => {
+  const p = fixture(t);
+  thread(t);
+  const saved = process.env.CODEX_HOME;
+  process.env.CODEX_HOME = process.env.FERRY_HOME;
+  t.after(() => {
+    if (saved === undefined) delete process.env.CODEX_HOME;
+    else process.env.CODEX_HOME = saved;
+  });
+  const b = page();
+  p.stage(b, 'codex');
+  let pauses = 0;
+  const options = {
+    whenIdle: true,
+    pause: async (ms) => {
+      assert.equal(ms, 10000);
+      assert.ok(p.state().whenIdle && p.state().preparing);
+      pauses++;
+    },
+    refresh: () => assert.fail('relay read during local outage'),
+  };
+  await assert.rejects(codexEvent(p.name), /No local Codex app server/);
+  await assert.rejects(
+    wakeOnce(p, b, undefined, acceptLocal, undefined, undefined, options),
+    (e) => e.status === 0 && /original Codex thread.*pending/i.test(e.message),
+  );
+  assert.equal(pauses, 3);
+  assert.deepEqual([p.state().cursor, p.state().pending, p.state().preparing], [0, b.cursor, true]);
+  const control = path.join(process.env.CODEX_HOME, 'app-server-control');
+  fs.mkdirSync(control, { mode: 0o700 });
+  fs.writeFileSync(path.join(control, 'app-server-control.sock'), '', { mode: 0o600 });
+  await assert.rejects(
+    wakeOnce(p, b, undefined, acceptLocal, undefined, undefined, options),
+    /owner-only Codex app-server socket/,
+  );
+  assert.equal(pauses, 3);
+});
+
+test('an arbitrary adapter error cannot request local retries by reporting a status', async (t) => {
+  const p = fixture(t),
+    b = page();
+  thread(t);
+  p.stage(b, 'codex');
+  const reject = async () => {
+    throw Object.assign(new Error('unexpected'), { status: 503 });
+  };
+  await assert.rejects(
+    wakeOnce(p, b, undefined, acceptLocal, undefined, reject, {
+      whenIdle: true,
+      pause: async () => assert.fail('unclassified retry'),
+      refresh: async () => assert.fail('unexpected relay read'),
+    }),
+    /unexpected/,
+  );
+  assert.equal(p.state().pending, b.cursor);
+});

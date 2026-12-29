@@ -615,6 +615,13 @@ function ownThread() {
   );
   return id;
 }
+// Mark transport failures separately from a rejected RPC or invalid
+// identity. Only a stored, undispatched queue may wait for the local host.
+class LocalHostUnavailable extends Problem {
+  constructor(message) {
+    super(message, 503);
+  }
+}
 function codexSocket() {
   const root = process.env.CODEX_HOME || path.join(os.homedir(), '.codex');
   check(path.isAbsolute(root) && process.getuid, 'Codex wake-up needs an owner-only local Unix app server.');
@@ -632,10 +639,10 @@ function codexSocket() {
     return file;
   } catch (e) {
     if (e instanceof Problem) throw e;
-    throw new Problem(
-      'No local Codex app server available. Keep the desktop session open or use a host adapter.',
-      ['ENOENT', 'ECONNREFUSED'].includes(e?.code) ? 503 : 0,
-    );
+    const message =
+      'No local Codex app server available. Keep the desktop session open or use a host adapter.';
+    if (['ENOENT', 'ECONNREFUSED'].includes(e?.code)) throw new LocalHostUnavailable(message);
+    throw new Problem(message);
   }
 }
 
@@ -688,7 +695,7 @@ async function withCodex(invoke) {
     pending;
   const close = () => {
     if (pending)
-      pending.reject(new Problem('Codex connection closed. Check the pending batch locally.', 503));
+      pending.reject(new LocalHostUnavailable('Codex connection closed. Check the pending batch locally.'));
     pending = null;
   };
   socket.onclose = socket.onerror = close;
@@ -948,7 +955,15 @@ export async function wakeOnce(
       // waiting. Never keep a host RPC open across a delay or a relay read.
       let unavailable = 0;
       const probe = async (dispatch) => {
-        const result = await notify(profile.name, dispatch, connect, beforeSend, idleOnly);
+        let result;
+        try {
+          result = await notify(profile.name, dispatch, connect, beforeSend, idleOnly);
+        } catch (error) {
+          if (!idleOnly || dispatched || !(error instanceof LocalHostUnavailable)) throw error;
+          // A local app restart must not tear down the remote stream and
+          // repeatedly refetch the same pending batch.
+          result = { can_notify: false, deferred: true };
+        }
         // A single idle read can race the final preflight. Reset the
         // allowance only after seeing normal work again. A dispatch
         // always commits the wake marker first and is never retried.

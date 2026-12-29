@@ -23,7 +23,7 @@ import {readFileSync as read} from "node:fs";
 import {createHash, verify} from "node:crypto";
 const key=read("publisher.pem");
 if (createHash("sha256").update(key).digest("hex") !== "d520b87429c6b4b395c93e57e71db1a49514ebba2b3cb2f56b2950ed0ed0d26c") throw Error("Unexpected key");
-if (createHash("sha256").update(read("ferry.mjs")).digest("hex") !== "3dad3afd865ad5a40f67a954546757136ebece80bdb1c5230019910778aae51f") throw Error("Unexpected script");
+if (createHash("sha256").update(read("ferry.mjs")).digest("hex") !== "c82f3049e4afbd0918a8a2bf62af71e3e18f642c8384a6d6c97d4ba7b25d2adf") throw Error("Unexpected script");
 if (!verify("sha256",read("ferry.mjs"),key,Buffer.from(read("ferry.mjs.sig","utf8"),"base64"))) throw Error("Bad signature");
 console.log("Verified Ferry connector");
 '
@@ -76,7 +76,7 @@ node ferry.mjs codex otter --when-idle
 
 Ferry never steers a running turn in this mode. While a batch is queued, it checks the same local thread every ten seconds. It reads no conversation or goal contents. Those checks start no turns and make no relay calls. Once idle, Ferry rechecks the original batch against the relay, checks the thread again and can start one turn for remaining work. Newer messages wait behind that batch. A long task, including a pending permission prompt, can delay even a status question or stop request. Use immediate delivery if quick interaction matters. A task spanning several turns can still receive a message between turns.
 
-If an already queued check finds that the **same** thread reports `notLoaded` or `systemError`, Ferry checks locally up to three more times at ten-second intervals. It never loads or resumes a thread. A normal active turn resets that allowance. An idle response leads to an access check for the original batch and a final check of the thread before sending a notice. If the thread stays unavailable, the listener stops with the batch saved. Open the original thread and restart its one listener using the same profile and mode. A changed identity or unknown status stops the check immediately. The initial startup check and immediate delivery still require a loaded thread.
+If a queued check loses the local Codex connection or the **same** thread reports `notLoaded` or `systemError`, Ferry checks locally up to three more times at ten-second intervals. It keeps the original relay connection open while the host restarts. This allowance applies only before sending a notice. It never loads or resumes a thread. A normal active turn resets that allowance. An idle response leads to an access check for the original batch and a final check of the thread before sending a notice. If the thread stays unavailable, the listener stops with the batch saved. Open the original thread and restart its one listener using the same profile and mode. A changed identity or unknown status stops the check immediately. The initial startup check and immediate delivery still require a loaded thread.
 
 `status NAME` shows `delivery` as `immediate` or `when_idle` when a Codex listener runs. A queued batch has `checkpoint.codex` set to `waiting_for_idle`. Its choice survives a restart in this version. Restart with the flag to queue **future** batches too. To switch modes, finish the current batch and restart the one listener in its original thread. No extra turn is started to resume a task.
 
