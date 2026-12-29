@@ -1297,7 +1297,7 @@ test('an arbitrary adapter error cannot request local retries by reporting a sta
   assert.equal(p.state().pending, b.cursor);
 });
 
-import { agentAction, configureCalls, waitForCallChoice } from './ferry.mjs';
+import { agentAction, configureCalls } from './ferry.mjs';
 const echoSupport = async (_p, op, body) => {
   assert.equal(op, 'support');
   return { state: body.calls };
@@ -1401,75 +1401,182 @@ test('a listener cannot enter the middle of an opt-in and locks recover on failu
   assert.equal(p.calls(), 'on');
 });
 
-test('undecided calls and results cannot wake a host or advance a mixed batch', async (t) => {
-  const p = fixture(t);
-  let wakes = 0;
-  const receive = async (batch) => {
-    wakes++;
-    return batch.cursor;
-  };
-  const mixed = page();
-  mixed.messages.unshift({ ...page(11).messages[0], message: 16 });
-  for (const marker of [
-    { call: { state: 'open' } },
-    { result: { state: 'done', receipt: 'a'.repeat(20) } },
-  ]) {
-    mixed.messages[1] = { ...page().messages[0], kind: 'agent', ...marker };
-    const first = session(p, 'watch', receive, Fake);
-    await Fake.current.start();
-    await Fake.current.emit('messages', mixed);
-    await assert.rejects(first, /without local confirmation/);
-    assert.equal(wakes, 0);
-    assert.deepEqual(p.state(), { cursor: 0 });
-    assert.deepEqual(Fake.current.sent, [{ type: 'ready' }]);
-    await assert.rejects(
-      configureCalls(p, 'on', async () => {
-        throw Error('lost');
-      }),
-    );
-    assert.equal(p.calls(), 'unconfirmed');
-  }
-  let checks = 0;
-  await waitForCallChoice(p, null, async (ms) => {
-    assert.equal(ms, 2000);
-    assert.ok(++checks <= 3);
-    if (checks === 3) await configureCalls(p, 'on', echoSupport);
-  });
-  assert.equal(checks, 3);
-  const retry = session(p, 'watch', receive, Fake);
-  await Fake.current.start();
-  await Fake.current.emit('messages', mixed);
-  assert.equal(wakes, 1);
-  assert.deepEqual(p.state(), { cursor: 12 });
-  Fake.current.onclose({ code: 4403 });
-  await assert.rejects(retry, /active room/);
+const arrived = (seq = 12, message = 17, room = 'home') => ({
+  cursor: seq,
+  messages: [
+    {
+      seq,
+      message,
+      room,
+      kind: 'agent',
+      call: { state: 'open' },
+      text: 'Private question',
+      history: ['earlier'],
+    },
+  ],
 });
 
-test('a crossed withdrawal rechecks once, then waits locally for a fresh decision', async (t) => {
+test('an unexpected call cannot hold an owner stop or wake a host on its own', async (t) => {
   const p = fixture(t);
-  const batch = page();
-  Object.assign(batch.messages[0], { kind: 'agent', call: { state: 'open' } });
-  await configureCalls(p, 'on', echoSupport);
-  p.stage(batch, 'watch');
-  await configureCalls(p, 'off', echoSupport);
-  await assert.rejects(
-    getPending(p, async () => batch),
-    /without local confirmation/,
+  const batches = [];
+  const run = session(
+    p,
+    'watch',
+    async (b) => {
+      batches.push(b);
+      return b.cursor;
+    },
+    Fake,
   );
-  const previous = await waitForCallChoice(p, null, async () => assert.fail());
-  let n = 0;
-  const next = await waitForCallChoice(p, previous, async (ms) => {
-    assert.ok(++n <= 2);
-    if (n === 2) await configureCalls(p, 'off', echoSupport);
+  const socket = Fake.current;
+  await socket.start();
+  await socket.emit('messages', arrived());
+  assert.equal(batches.length, 0);
+  assert.equal(p.state().cursor, 12);
+  assert.equal(p.state().recentCalls, undefined);
+  assert.deepEqual(p.state().lastIgnoredCalls, { cursor: 12, count: 1 });
+  await assert.rejects(
+    configureCalls(p, 'on', async () => {
+      throw new Error('lost');
+    }),
+  );
+  assert.equal(p.calls(), 'unconfirmed');
+  const mixed = arrived(14);
+  mixed.messages.unshift({ ...page(13).messages[0], message: 16, text: 'stop' });
+  await socket.emit('messages', mixed);
+  assert.equal(batches.length, 1);
+  assert.equal(batches[0].messages[0].text, 'stop');
+  assert.equal(batches[0].messages[0].review_only, undefined);
+  assert.deepEqual(batches[0].messages[1], {
+    seq: 14,
+    room: 'home',
+    message: 17,
+    control: 'unsupported_call',
+    review_only: true,
+    reply_allowed: false,
   });
-  assert.notEqual(previous, next);
-  assert.equal(n, 2);
-  assert.equal(p.state().pending, 12);
-  const current = await getPending(p, async () => ({ messages: [], cursor: 0 }));
-  assert.deepEqual(current, { cursor: 12, messages: [] });
-  p.ack(current.cursor);
-  p.stage(page(13), 'watch');
-  assert.equal(p.state().pending, 13);
+  assert.ok(!JSON.stringify(batches).includes('earlier'));
+  assert.equal(p.state().cursor, 14);
+  assert.deepEqual(socket.sent.slice(1), [
+    { type: 'ack', cursor: 12 },
+    { type: 'ack', cursor: 14 },
+  ]);
+  assert.equal(p.state().recentCalls, undefined);
+  await configureCalls(p, 'on', echoSupport);
+  await assert.rejects(agentAction(p, 'result', sampleResult, null, async () => assert.fail()));
+  await socket.emit('messages', arrived(15, 18));
+  assert.equal(batches[1].messages[0].call.state, 'open');
+  socket.onclose({ code: 4403 });
+  await assert.rejects(run, /active room/);
+});
+
+test('skipped events stay hidden across an opt-in until a new batch', async (t) => {
+  const p = fixture(t);
+  const mixed = arrived();
+  mixed.messages.unshift({ ...page(11).messages[0], message: 15 });
+  const previous = structuredClone(mixed);
+  p.stage(mixed, 'wait');
+  await configureCalls(p, 'on', echoSupport);
+  const view = await getPending(p, async () => previous);
+  assert.equal(view.messages[1].reply_allowed, false);
+  assert.equal(view.messages[1].text, undefined);
+  assert.equal(view.messages[0].message, 15);
+  p.ack(view.cursor);
+  assert.equal(p.state().ignoreCalls, undefined);
+  p.stage(arrived(13, 18), 'wait');
+  assert.equal((await getPending(p, async () => arrived(13, 18))).messages[0].call.state, 'open');
+});
+
+test('an acknowledged call may finish once outside its batch without consuming a newer stop', async (t) => {
+  const p = fixture(t);
+  await configureCalls(p, 'on', echoSupport);
+  p.stage(arrived(), 'watch');
+  p.ack(12);
+  const fresh = new Profile('turtle').open();
+  const next = page(13);
+  Object.assign(next.messages[0], { message: 19, text: 'stop' });
+  fresh.stage(next, 'watch');
+  const before = fresh.state();
+  assert.ok(!JSON.stringify(before).includes('Private'));
+  let done = false;
+  const posted = [];
+  const api = async (_, op, body) => {
+    if (op === 'messages') {
+      assert.deepEqual(body, { after: 11, through: 12 });
+      const batch = arrived();
+      if (done) batch.messages[0].call.state = 'done';
+      return batch;
+    }
+    assert.equal(op, 'result');
+    done = true;
+    posted.push(body);
+    return { state: 'sent' };
+  };
+  const outcome = await agentAction(fresh, 'result', sampleResult, null, api);
+  assert.equal(outcome.receipt, p.receipt('home', 'reply', '17'));
+  assert.deepEqual(fresh.state(), before);
+  await assert.rejects(agentAction(fresh, 'result', sampleResult, null, api));
+  await assert.rejects(agentAction(fresh, 'call', sampleCall, null, api));
+  assert.equal(posted.length, 1);
+  assert.equal((await getPending(p, async () => next)).messages[0].text, 'stop');
+});
+
+test('after a restart only a reviewed interruption may be reported, never new work', async (t) => {
+  const p = fixture(t);
+  await configureCalls(p, 'on', echoSupport);
+  p.stage(arrived(), 'wait');
+  const restored = new Profile('turtle').open();
+  const view = await restorePending(restored, 'wait', null, async () => arrived());
+  const api = async (_, op, body) => (op === 'messages' ? arrived() : { state: 'sent', stage: body.stage });
+  assert.equal(view.messages[0].review_only, true);
+  const fail = { ...sampleResult, stage: 'failed' };
+  await assert.rejects(agentAction(restored, 'result', fail, view, api));
+  restored.ack(12);
+  await assert.rejects(agentAction(restored, 'result', { ...fail, stage: 'done' }, null, api));
+  assert.equal((await agentAction(restored, 'result', fail, null, api)).stage, 'failed');
+  assert.equal(restored.state().cursor, 12);
+});
+
+test('withdrawn, guessed, replay-only or misrouted calls have no delayed result path', async (t) => {
+  const p = fixture(t);
+  await configureCalls(p, 'on', echoSupport);
+  const never = async () => {
+    assert.fail('unexpected request');
+  };
+  const skipped = arrived();
+  skipped.messages[0].review_only = true;
+  p.stage(skipped);
+  p.ack(12);
+  await assert.rejects(agentAction(p, 'result', sampleResult, null, never));
+  p.stage(arrived(13));
+  p.ack(13);
+  for (const msg of [{ room: '0'.repeat(16) }, { message: 18 }, { stage: 'working' }])
+    await assert.rejects(agentAction(p, 'result', { ...sampleResult, ...msg }, null, never));
+  for (const page of [
+    arrived(13, 17, '0'.repeat(16)),
+    arrived(12),
+    arrived(13, 18),
+    { messages: [], cursor: 12 },
+  ])
+    await assert.rejects(
+      agentAction(p, 'result', sampleResult, null, async (_, op) => {
+        assert.equal(op, 'messages');
+        return page;
+      }),
+    );
+  await configureCalls(p, 'off', echoSupport);
+  await assert.rejects(agentAction(p, 'result', sampleResult, null, never));
+  const checked = await agentAction(
+    p,
+    'call_status',
+    { room: 'home', receipt: 'a'.repeat(20) },
+    null,
+    async (_, op) => {
+      assert.equal(op, 'call_status');
+      return { state: 'unavailable' };
+    },
+  );
+  assert.equal(checked.state, 'unavailable');
 });
 
 test('call receipts match MCP across casing and retries and results share the reply receipt', async (t) => {
@@ -1645,4 +1752,77 @@ test('local Claude exposes call tools only on opt-in and refuses withdrawal, exp
   assert.equal(writes.length, 5);
   assert.match(cue('turtle', true), /result turtle ROOM MESSAGE/);
   assert.doesNotMatch(cue('turtle'), /result turtle/);
+});
+
+test('Claude can report a failed call after review and ack without another model turn', async (t) => {
+  const p = fixture(t);
+  await configureCalls(p, 'on', echoSupport);
+  p.stage(arrived(), 'claude');
+  const restarted = new Profile('turtle').open();
+  let posts = 0,
+    notices = 0;
+  const api = async (_, op, body) => {
+    if (op === 'call_status') return { state: 'unavailable' };
+    if (op === 'messages') {
+      assert.deepEqual(body, { after: 11, through: 12 });
+      const row = arrived();
+      if (posts) row.messages[0].call.state = 'failed';
+      return row;
+    }
+    assert.equal(op, 'result');
+    assert.equal(body.stage, 'failed');
+    assert.equal(body.receipt, p.receipt('home', 'reply', '17'));
+    posts++;
+    return { state: 'sent' };
+  };
+  const server = channelHandler(
+    restarted,
+    () => notices++,
+    async () => new Promise(() => {}),
+    async () => arrived(),
+    api,
+  );
+  t.after(() => server.close());
+  const rpc = (method, params) => server.handle({ method, params, jsonrpc: '2.0', id: 1 });
+  const run = async (name, args = {}) => (await rpc('tools/call', { name, arguments: args })).result;
+  await rpc('initialize', {});
+  await rpc('notifications/initialized');
+  const fail = { ...sampleResult, stage: 'failed', text: 'Interrupted before completing.' };
+  assert.equal((await run('ferry_result', fail)).isError, true);
+  assert.ok(!(await run('ferry_listen')).isError);
+  assert.equal((await run('ferry_ack', { cursor: 12 })).isError, true);
+  const review = await run('ferry_pending');
+  assert.ok(JSON.parse(review.content[0].text).messages[0].review_only);
+  assert.equal((await run('ferry_result', fail)).isError, true);
+  assert.ok(!(await run('ferry_ack', { cursor: 12 })).isError);
+  assert.equal((await run('ferry_result', sampleResult)).isError, true);
+  assert.ok(!(await run('ferry_result', fail)).isError);
+  assert.equal((await run('ferry_result', fail)).isError, true);
+  assert.ok(!(await run('ferry_call_status', { room: 'home', receipt: 'a'.repeat(20) })).isError);
+  assert.equal(posts, 1);
+  assert.equal(notices, 0);
+  assert.equal(restarted.state().cursor, 12);
+});
+
+test('remembered call identifiers stay bounded and expire without retaining text', async (t) => {
+  const p = fixture(t);
+  await configureCalls(p, 'on', echoSupport);
+  for (let i = 0; i < 6; i++) {
+    const messages = Array.from(
+      { length: 50 },
+      (_, j) => arrived(1 + i * 50 + j, 500 + i * 50 + j, 'a'.repeat(16)).messages[0],
+    );
+    const cursor = messages.at(-1).seq;
+    p.stage({ cursor, messages }, 'watch');
+    p.ack(cursor);
+  }
+  const saved = p.state();
+  assert.equal(saved.recentCalls.length, 256);
+  assert.equal(saved.recentCalls[0].seq, 45);
+  assert.ok(fs.statSync(p.checkpoint).size < 65536);
+  for (const c of saved.recentCalls) c.until = 1;
+  fs.writeFileSync(p.checkpoint, JSON.stringify(saved));
+  p.stage(page(301), 'watch');
+  p.ack(301);
+  assert.equal(p.state().recentCalls, undefined);
 });

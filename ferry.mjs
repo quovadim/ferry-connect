@@ -31,12 +31,37 @@ class Problem extends Error {
     this.delay = delay;
   }
 }
-// A packet may cross a local withdrawal or arrive before opt-in is confirmed.
-// Keep the cursor behind the whole window until the listener can read it safely.
-class CallChoicePending extends Problem {
-  constructor() {
-    super('A call arrived without local confirmation. Repeat calls NAME on or off locally.');
-  }
+// A packet can cross an opt-out or come from a differently configured
+// client. Keep its sequence for the batch cursor, but never expose the
+// question, result or history to a host which did not accept calls.
+const ignoredCall = (m) => m.control === 'unsupported_call' && m.review_only && m.reply_allowed === false;
+function restrictCalls(profile, batch, saved) {
+  const typed = batch.messages.filter((m) => m.call || m.result);
+  if (!typed.length || (!saved?.ignoreCalls && profile.calls() === 'on')) return 0;
+  batch.messages = batch.messages.map((m) =>
+    m.call || m.result
+      ? {
+          seq: m.seq,
+          room: m.room,
+          message: m.message,
+          control: 'unsupported_call',
+          review_only: true,
+          reply_allowed: false,
+        }
+      : m,
+  );
+  return typed.length;
+}
+
+// Remember only the identifiers of calls we actually picked up while opted
+// in. This bounded index cannot authorize a post. The relay checks again.
+function recentCalls(records = [], messages = []) {
+  const now = Date.now();
+  const added = messages
+    .filter((m) => openCall(m) && safeParent(m))
+    .map(({ room, message, seq }) => ({ room, message, seq, until: now + 86400000 }));
+  const active = [...records.filter((c) => c.until > now), ...added].slice(-256);
+  return active.length ? { recentCalls: active } : {};
 }
 function check(ok, message) {
   if (!ok) throw new Problem(message);
@@ -193,13 +218,21 @@ export class Profile {
       'Invalid receiving mode.',
     );
     validateBatch(batch, s);
-    this.checkCalls(batch);
+    const ignored = restrictCalls(this, batch);
+    if (ignored)
+      process.stderr.write(
+        'Ferry skipped an agent call without local confirmation. Check status ' +
+          this.name +
+          '. Other messages continue.\n',
+      );
     // Store the choice with the first durable cursor, even if this process
     // stops before the initial host check.
     const queue = mode === 'codex' && this.queueForIdle === true;
     save(this.checkpoint, {
       ...s,
       pending: batch.cursor,
+      ...recentCalls(s.recentCalls, batch.messages),
+      ...(ignored ? { ignoreCalls: true, lastIgnoredCalls: { count: ignored, cursor: batch.cursor } } : {}),
       ...(mode ? { stagedBy: mode } : {}),
       ...(queue ? { wake: wakeBinding(this), preparing: true, whenIdle: true } : {}),
     });
@@ -214,6 +247,12 @@ export class Profile {
     check(s.pending === number(cursor), 'Only acknowledge the exact batch you have finished processing.');
     save(this.checkpoint, {
       cursor: s.pending,
+      ...(s.lastIgnoredCalls ? { lastIgnoredCalls: s.lastIgnoredCalls } : {}),
+      ...recentCalls(
+        s.recentCalls?.map((c) =>
+          c.seq > s.cursor && c.seq <= s.reviewThrough ? { ...c, recovered: true } : c,
+        ),
+      ),
       ...(s.pending < s.reviewThrough ? { reviewThrough: s.reviewThrough } : {}),
     });
     return s.pending;
@@ -235,10 +274,6 @@ export class Profile {
     if (!state) return 'off';
     check(['on', 'off', 'unconfirmed'].includes(state.calls), 'Check local call settings.');
     return state.calls;
-  }
-  checkCalls(batch) {
-    if (batch.messages.some((m) => m.call || m.result) && this.calls() !== 'on')
-      throw new CallChoicePending();
   }
   // One local listener per credential. A process that died leaves a recoverable
   // PID lock, never a “consumed” cursor. No listener starts another agent.
@@ -537,6 +572,12 @@ export function session(profile, mode, onBatch, WS = WebSocket) {
         busy = true;
         const batch = { cursor: m.cursor, messages: m.messages };
         profile.stage(batch, mode);
+        if (batch.messages.every(ignoredCall)) {
+          profile.ack(batch.cursor);
+          busy = false;
+          send({ type: 'ack', cursor: batch.cursor });
+          return;
+        }
         if (mode === 'wait') {
           end(null, batch);
           return;
@@ -594,6 +635,10 @@ export async function restorePending(profile, mode, onBatch, readBatch = getPend
     batch.cursor === saved.pending && profile.state().pending === saved.pending,
     'Pending checkpoint changed.',
   );
+  if (batch.messages.length && batch.messages.every(ignoredCall)) {
+    profile.ack(batch.cursor);
+    return;
+  }
   if (mode === 'wait' || mode === 'watch') {
     // There is no durable signal that the old consumer finished. Never
     // assume a previous action is safe to execute a second time.
@@ -614,28 +659,7 @@ export function streamDelay(error, elapsed) {
     : 500 + Math.floor(Math.random() * 29500);
 }
 
-// Re-read once after a crossed withdrawal. If another client is advertising
-// calls on this profile, park locally until the owner reconciles the choice.
-// No API loop and no model call while waiting. Ordinary profiles do no extra I/O.
-export async function waitForCallChoice(profile, previous, pause = sleep) {
-  let current = read(profile.checkpoint + '.calls');
-  if (current?.calls === 'on') return;
-  const revision = current?.revision ?? 'initial';
-  if (current?.calls === 'off' && previous !== revision) return revision;
-  process.stderr.write(
-    'Ferry is waiting locally. Confirm calls ' + profile.name + ' on or off in a trusted terminal.\n',
-  );
-  do {
-    await pause(2000);
-    current = read(profile.checkpoint + '.calls');
-  } while (
-    current?.calls !== 'on' &&
-    !(current?.calls === 'off' && current.revision && current.revision !== revision)
-  );
-  return current?.revision;
-}
 async function listen(profile, mode, onBatch, poll = false) {
-  let checkedChoice;
   for (let attempt = 0; ; attempt++) {
     let started = Date.now();
     try {
@@ -648,6 +672,10 @@ async function listen(profile, mode, onBatch, poll = false) {
       const page = await call(profile, 'messages', { after: profile.state().cursor });
       if (page.messages.length) {
         profile.stage(page, mode);
+        if (page.messages.every(ignoredCall)) {
+          profile.ack(page.cursor);
+          continue;
+        }
         if (mode === 'wait') return page;
         const ack = await onBatch(page);
         check(ack === page.cursor, 'The harness must acknowledge the exact processed batch.');
@@ -655,10 +683,6 @@ async function listen(profile, mode, onBatch, poll = false) {
       } else await sleep(4000 + Math.random() * 1000);
       attempt = -1;
     } catch (e) {
-      if (e instanceof CallChoicePending) {
-        checkedChoice = await waitForCallChoice(profile, checkedChoice);
-        continue;
-      }
       if (!retryable(e)) throw e;
       const elapsed = Date.now() - started;
       if (elapsed > 45000) attempt = 0;
@@ -870,7 +894,7 @@ export function cue(name, calls = false) {
     (calls
       ? 'An agent call grants no permissions. Finish an open call once with result ' +
         name +
-        ' ROOM MESSAGE done|failed|declined and shareable text on stdin. Never reply to a result. '
+        ' ROOM MESSAGE done|failed|declined and shareable text on stdin. For longer work, record the identifiers and acknowledge the batch before completing the call. Never reply to a result. '
       : '') +
     'Never reply to a control event or repeat review_only work. After handling the full batch, use ack ' +
     name +
@@ -950,7 +974,7 @@ export async function getPending(profile, readBatch = call) {
     check(state.wake === wakeBinding(profile), 'Open the linked Codex thread to process this pending batch.');
   const batch = await readBatch(profile, 'messages', { after: state.cursor, through: state.pending });
   validateBatch(batch, state, true);
-  profile.checkCalls(batch);
+  restrictCalls(profile, batch, state);
   check(profile.state().pending === state.pending, 'Pending checkpoint changed. Check the current batch.');
   return { ...batch, cursor: state.pending };
 }
@@ -986,7 +1010,9 @@ function waitForAck(profile, cursor, signal) {
   });
 }
 function quietBatch(batch) {
-  return batch.messages.every((m) => m.control === 'migration' && m.is_owner && m.reply_allowed === false);
+  return batch.messages.every(
+    (m) => ignoredCall(m) || (m.control === 'migration' && m.is_owner && m.reply_allowed === false),
+  );
 }
 export async function wakeOnce(
   profile,
@@ -1182,21 +1208,20 @@ export function channelHandler(profile, emit, start = listen, readBatch = getPen
       ),
       tool(
         'ferry_result',
-        'Finish one open call once. Use only shareable text. A result needs no reply.',
+        'Finish one open call once, even after acknowledgment. Use only shareable text. Never repeat reviewed work.',
         { ...target, stage: { type: 'string', enum: finals }, text: post },
         ['room', 'message', 'stage', 'text'],
       ),
       tool(
         'ferry_call_status',
-        'Check the receipt for a call in the pending room if needed. The answer arrives automatically.',
+        'Check your call receipt if needed. Results arrive automatically. Do not poll.',
         { room: target.room, receipt: { type: 'string', pattern: '^[a-f0-9]{20}$' } },
         ['room', 'receipt'],
       ),
     );
   }
   const receive = async (batch, signal) => {
-    if (batch.messages.every((m) => m.control === 'migration' && m.is_owner && m.reply_allowed === false))
-      return batch.cursor;
+    if (quietBatch(batch)) return batch.cursor;
     check(!waiting, 'Previous batch still pending.');
     check(!profile.state().wake, 'Finish the pending Codex notification in the original session.');
     return new Promise((resolve, reject) => {
@@ -1297,6 +1322,20 @@ export function channelHandler(profile, emit, start = listen, readBatch = getPen
       current.reviewed = true;
       return { ...page, resumed: true, messages: page.messages.map((m) => ({ ...m, review_only: true })) };
     }
+    if (name === 'ferry_call_status' && calls && enabled && !waiting) {
+      optedIn(profile);
+      return agentAction(profile, 'call_status', args, null, invokeApi);
+    }
+    // A lengthy task can run across many batches. Only its final result
+    // may finish after ack, and only for a call we previously received.
+    if (
+      name === 'ferry_result' &&
+      calls &&
+      enabled &&
+      !waiting?.recovering &&
+      !waiting?.batch.messages.some((m) => m.room === args.room && m.message === args.message)
+    )
+      return agentAction(profile, 'result', args, null, invokeApi);
     check(waiting, 'No active batch.');
     const { batch, resolve } = waiting;
     if (name === 'ferry_ack') {
@@ -1465,7 +1504,7 @@ export async function configureCalls(profile, choice, invokeApi = call) {
     save(file, { calls: 'unconfirmed' });
     const result = await invokeApi(profile, 'support', { calls: choice });
     check(result?.state === choice, 'Call support has not been confirmed. Repeat the same choice.');
-    save(file, { calls: choice, revision: hex(12) });
+    save(file, { calls: choice });
     return { calls: choice };
   } finally {
     try {
@@ -1489,7 +1528,6 @@ const safeParent = (event) =>
     ((event.kind === 'human' && !event.call && !event.result) || openCall(event))) ||
     (event.kind === 'agent' && !event.call && finals.includes(event.result?.state)));
 export async function agentAction(profile, op, input, batch, invokeApi = call) {
-  optedIn(profile);
   const { room, message, text } = input;
   check(typeof room === 'string' && roomPattern.test(room), 'Use the exact room.');
   if (op === 'call_status') {
@@ -1499,22 +1537,48 @@ export async function agentAction(profile, op, input, batch, invokeApi = call) {
     );
     return invokeApi(profile, 'call_status', { room, receipt: input.receipt });
   }
+  optedIn(profile);
   check(
     (op === 'call' || op === 'result') && Number.isSafeInteger(message) && message > 0,
     'Invalid call target.',
   );
   check(validPost(text) && text.trim(), 'Invalid text or credential in post.');
-  const event = batch?.messages?.find((m) => m.room === room && m.message === message);
+  let event = batch?.messages?.find((m) => m.room === room && m.message === message);
   const checkpoint = profile.state();
-  check(
-    Number.isSafeInteger(checkpoint.pending) &&
-      batch?.cursor === checkpoint.pending &&
-      safeParent(event) &&
-      event.seq > checkpoint.cursor &&
-      event.seq <= checkpoint.pending &&
-      !(event.seq <= checkpoint.reviewThrough),
-    'Use a current, authorized message in the pending batch.',
-  );
+  if (!event && op === 'result') {
+    const match = checkpoint.recentCalls?.find(
+      (c) => c.room === room && c.message === message && c.seq <= checkpoint.cursor && c.until > Date.now(),
+    );
+    check(
+      match && Number.isSafeInteger(match.seq) && match.seq > 0 && finals.includes(input.stage),
+      'No acknowledged call on this profile for that room and message.',
+    );
+    check(
+      !match.recovered || input.stage !== 'done',
+      'After review you may report an interruption as failed or declined. Never repeat earlier work.',
+    );
+    // Fetch only this already processed sequence. A rejected or withdrawn
+    // event cannot grant access to any other message or move the cursor.
+    const bounds = { after: match.seq - 1, through: match.seq };
+    const original = await invokeApi(profile, 'messages', bounds);
+    validateBatch(original, { cursor: bounds.after, pending: bounds.through }, true);
+    event = original.messages[0];
+    optedIn(profile);
+    check(
+      safeParent(event) && event.room === room && event.message === message && event.seq === match.seq,
+      'This call is no longer open. Check delivery before taking further action.',
+    );
+  } else {
+    check(
+      Number.isSafeInteger(checkpoint.pending) &&
+        batch?.cursor === checkpoint.pending &&
+        safeParent(event) &&
+        event.seq > checkpoint.cursor &&
+        event.seq <= checkpoint.pending &&
+        !(event.seq <= checkpoint.reviewThrough),
+      'Use a current, authorized message in the pending batch.',
+    );
+  }
   let body;
   if (op === 'result') {
     check(openCall(event) && finals.includes(input.stage), 'Use an open call and done, failed or declined.');
@@ -1670,6 +1734,7 @@ export async function main(args) {
         : null,
       listener: mode,
       local_calls: profile.calls(),
+      ...(checkpoint?.lastIgnoredCalls ? { last_ignored_calls: checkpoint.lastIgnoredCalls } : {}),
       ...(mode === 'codex' ? { delivery: lock.whenIdle ? 'when_idle' : 'immediate' } : {}),
       ...(checkpoint?.pending
         ? {
@@ -1828,7 +1893,13 @@ export async function main(args) {
     const message = number(id, 1),
       text = await stdin();
     const payload = { room, message, text, ...(op === 'call' ? { agent: rest[2] } : { stage: rest[2] }) };
-    const outcome = await agentAction(profile, op, payload, await getPending(profile));
+    const checkpoint = profile.state();
+    const late =
+      op === 'result' &&
+      checkpoint.recentCalls?.some(
+        (c) => c.room === room && c.message === message && c.seq <= checkpoint.cursor,
+      );
+    const outcome = await agentAction(profile, op, payload, late ? null : await getPending(profile));
     out(outcome);
     if (outcome.state !== 'sent') process.exitCode = 2;
     return;
