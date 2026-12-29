@@ -1296,3 +1296,353 @@ test('an arbitrary adapter error cannot request local retries by reporting a sta
   );
   assert.equal(p.state().pending, b.cursor);
 });
+
+import { agentAction, configureCalls, waitForCallChoice } from './ferry.mjs';
+const echoSupport = async (_p, op, body) => {
+  assert.equal(op, 'support');
+  return { state: body.calls };
+};
+const sampleCall = { room: 'home', message: 17, agent: '@Otter', text: 'Check the example output.' };
+const sampleResult = { room: 'home', message: 17, stage: 'done', text: 'It matches.' };
+
+test('calls require a local profile choice and never modify the listener cursor', async (t) => {
+  const p = fixture(t),
+    same = new Profile('alias').create(p.key),
+    other = new Profile('other').create();
+  const batch = page();
+  p.stage(batch, 'watch');
+  const snapshot = p.state();
+  let touched = false;
+  await assert.rejects(
+    agentAction(p, 'call', sampleCall, batch, async () => {
+      touched = true;
+    }),
+    /local opt-in/,
+  );
+  assert.equal(touched, false);
+  await assert.rejects(configureCalls(p, 'yes', echoSupport));
+  const unlock = p.lock('watch');
+  t.after(unlock);
+  await configureCalls(p, 'on', echoSupport);
+  assert.equal(same.calls(), 'on');
+  assert.equal(other.calls(), 'off');
+  assert.equal(fs.statSync(p.checkpoint + '.calls').mode & 0o777, 0o600);
+  assert.throws(() => same.lock('wait'));
+  p.ack(batch.cursor);
+  assert.equal(same.calls(), 'on');
+  assert.deepEqual(same.state(), { cursor: snapshot.pending });
+  await configureCalls(same, 'off', echoSupport);
+  assert.equal(p.calls(), 'off');
+  assert.throws(() => same.lock('wait'));
+});
+
+test('incompatible active readers block new call opt-ins but cannot prevent withdrawal', async (t) => {
+  const p = fixture(t),
+    release = p.lock('claude');
+  t.after(release);
+  await assert.rejects(configureCalls(p, 'on', echoSupport), /listener/);
+  assert.deepEqual(await configureCalls(p, 'off', echoSupport), { calls: 'off' });
+  release();
+  await configureCalls(p, 'on', echoSupport);
+  const drop = p.lock('claude');
+  t.after(drop);
+  await configureCalls(p, 'on', echoSupport);
+  assert.equal(p.calls(), 'on');
+});
+
+test('an interrupted or overlapping opt-in fails closed and can be withdrawn', async (t) => {
+  const p = fixture(t);
+  let finish;
+  const current = configureCalls(
+    p,
+    'on',
+    () =>
+      new Promise((resolve) => {
+        finish = resolve;
+      }),
+  );
+  assert.equal(p.calls(), 'unconfirmed');
+  await assert.rejects(configureCalls(p, 'off', echoSupport), /listener/);
+  finish({ state: 'off' });
+  await assert.rejects(current);
+  assert.equal(p.calls(), 'unconfirmed');
+  await configureCalls(p, 'on', echoSupport);
+  await assert.rejects(
+    configureCalls(p, 'off', async () => {
+      throw new Error('no service');
+    }),
+  );
+  assert.equal(p.calls(), 'unconfirmed');
+  await assert.rejects(agentAction(p, 'call', sampleCall, page(), echoSupport), /local opt-in/);
+  assert.equal((await configureCalls(p, 'off', echoSupport)).calls, 'off');
+});
+
+test('a listener cannot enter the middle of an opt-in and locks recover on failure', async (t) => {
+  const p = fixture(t);
+  let reply;
+  const pending = configureCalls(
+    p,
+    'on',
+    () =>
+      new Promise((resolve) => {
+        reply = resolve;
+      }),
+  );
+  assert.throws(() => p.lock('claude'), /listener/);
+  assert.throws(() => p.lock('watch'), /listener/);
+  reply({ state: 'off' });
+  await assert.rejects(pending, /not been confirmed/);
+  const close = p.lock('claude');
+  t.after(close);
+  await assert.rejects(configureCalls(p, 'on', echoSupport), /listener/);
+  assert.equal(p.calls(), 'unconfirmed');
+  close();
+  await configureCalls(p, 'on', echoSupport);
+  assert.equal(p.calls(), 'on');
+});
+
+test('undecided calls and results cannot wake a host or advance a mixed batch', async (t) => {
+  const p = fixture(t);
+  let wakes = 0;
+  const receive = async (batch) => {
+    wakes++;
+    return batch.cursor;
+  };
+  const mixed = page();
+  mixed.messages.unshift({ ...page(11).messages[0], message: 16 });
+  for (const marker of [
+    { call: { state: 'open' } },
+    { result: { state: 'done', receipt: 'a'.repeat(20) } },
+  ]) {
+    mixed.messages[1] = { ...page().messages[0], kind: 'agent', ...marker };
+    const first = session(p, 'watch', receive, Fake);
+    await Fake.current.start();
+    await Fake.current.emit('messages', mixed);
+    await assert.rejects(first, /without local confirmation/);
+    assert.equal(wakes, 0);
+    assert.deepEqual(p.state(), { cursor: 0 });
+    assert.deepEqual(Fake.current.sent, [{ type: 'ready' }]);
+    await assert.rejects(
+      configureCalls(p, 'on', async () => {
+        throw Error('lost');
+      }),
+    );
+    assert.equal(p.calls(), 'unconfirmed');
+  }
+  let checks = 0;
+  await waitForCallChoice(p, null, async (ms) => {
+    assert.equal(ms, 2000);
+    assert.ok(++checks <= 3);
+    if (checks === 3) await configureCalls(p, 'on', echoSupport);
+  });
+  assert.equal(checks, 3);
+  const retry = session(p, 'watch', receive, Fake);
+  await Fake.current.start();
+  await Fake.current.emit('messages', mixed);
+  assert.equal(wakes, 1);
+  assert.deepEqual(p.state(), { cursor: 12 });
+  Fake.current.onclose({ code: 4403 });
+  await assert.rejects(retry, /active room/);
+});
+
+test('a crossed withdrawal rechecks once, then waits locally for a fresh decision', async (t) => {
+  const p = fixture(t);
+  const batch = page();
+  Object.assign(batch.messages[0], { kind: 'agent', call: { state: 'open' } });
+  await configureCalls(p, 'on', echoSupport);
+  p.stage(batch, 'watch');
+  await configureCalls(p, 'off', echoSupport);
+  await assert.rejects(
+    getPending(p, async () => batch),
+    /without local confirmation/,
+  );
+  const previous = await waitForCallChoice(p, null, async () => assert.fail());
+  let n = 0;
+  const next = await waitForCallChoice(p, previous, async (ms) => {
+    assert.ok(++n <= 2);
+    if (n === 2) await configureCalls(p, 'off', echoSupport);
+  });
+  assert.notEqual(previous, next);
+  assert.equal(n, 2);
+  assert.equal(p.state().pending, 12);
+  const current = await getPending(p, async () => ({ messages: [], cursor: 0 }));
+  assert.deepEqual(current, { cursor: 12, messages: [] });
+  p.ack(current.cursor);
+  p.stage(page(13), 'watch');
+  assert.equal(p.state().pending, 13);
+});
+
+test('call receipts match MCP across casing and retries and results share the reply receipt', async (t) => {
+  const p = fixture(t);
+  await configureCalls(p, 'on', echoSupport);
+  const batch = page();
+  p.stage(batch);
+  const output = [];
+  const mock = async (_, op, body) => {
+    output.push({ op, ...body });
+    return { state: 'sent' };
+  };
+  const a = await agentAction(p, 'call', sampleCall, batch, mock);
+  const b = await agentAction(p, 'call', { ...sampleCall, agent: 'otter' }, batch, mock);
+  const expected = createHmac('sha256', p.key)
+    .update(JSON.stringify(['ferry.v1', 'home', 'call', '17', 'otter', sampleCall.text]))
+    .digest('hex')
+    .slice(0, 20);
+  assert.equal(a.receipt, expected);
+  assert.equal(a.receipt, b.receipt);
+  assert.deepEqual(output[0], {
+    op: 'call',
+    agent: 'otter',
+    text: sampleCall.text,
+    for: 17,
+    room: 'home',
+    receipt: expected,
+  });
+  assert.deepEqual(output[1], output[0]);
+  assert.notEqual(
+    (await agentAction(p, 'call', { ...sampleCall, text: 'Another question' }, batch, mock)).receipt,
+    expected,
+  );
+  await agentAction(p, 'call_status', { room: 'home', receipt: expected }, null, mock);
+  assert.deepEqual(output[3], { op: 'call_status', room: 'home', receipt: expected });
+  Object.assign(batch.messages[0], { kind: 'agent', call: { state: 'open' } });
+  for (const stage of ['done', 'failed', 'declined']) {
+    const r = await agentAction(p, 'result', { ...sampleResult, stage }, batch, mock);
+    assert.equal(r.receipt, p.receipt('home', 'reply', '17'));
+    assert.deepEqual(output.at(-1), { op: 'result', ...sampleResult, stage, receipt: r.receipt });
+  }
+  const interrupted = agentAction(p, 'result', sampleResult, batch, async () => {
+    throw new Error('private failure');
+  });
+  await assert.rejects(
+    interrupted,
+    (e) => e.message.includes(output.at(-1).receipt) && !e.message.includes('private failure'),
+  );
+  assert.equal(p.state().pending, batch.cursor);
+});
+
+test('only verified pending work can be called and only an open call gets a result', async (t) => {
+  const p = fixture(t);
+  await configureCalls(p, 'on', echoSupport);
+  const batch = page();
+  let count = 0;
+  const mock = async () => {
+    count++;
+    return { state: 'sent' };
+  };
+  const perform = (op = 'call', value = sampleCall, patch = {}, cursor = batch.cursor) =>
+    agentAction(p, op, value, { cursor, messages: [{ ...batch.messages[0], ...patch }] }, mock);
+  await assert.rejects(perform('call', sampleCall, {}, 0));
+  p.stage(batch);
+  for (const patch of [
+    { review_only: true },
+    { seq: 99 },
+    { control: 'update' },
+    { scope: 'control' },
+    { kind: 'agent' },
+    { reply_allowed: false },
+    { kind: 'agent', call: { state: 'done' } },
+    { kind: 'agent', result: { state: 'open' } },
+    { kind: 'agent', call: { state: 'open' }, review_only: true },
+  ]) {
+    await assert.rejects(perform('call', sampleCall, patch));
+    await assert.rejects(perform('result', sampleResult, patch));
+  }
+  for (const patch of [
+    { agent: '@a @b' },
+    { agent: '@@otter' },
+    { agent: 'a/b' },
+    { message: 18 },
+    { room: '0'.repeat(16) },
+    { message: '17' },
+    { text: ' ' },
+    { text: 'x'.repeat(4097) },
+    { text: p.key },
+  ]) {
+    await assert.rejects(perform('call', { ...sampleCall, ...patch }));
+  }
+  await assert.rejects(perform('result', sampleResult));
+  await assert.rejects(
+    perform('result', { ...sampleResult, stage: 'waiting' }, { kind: 'agent', call: { state: 'open' } }),
+  );
+  await assert.rejects(perform('call_status', { room: 'home', receipt: '?' }));
+  await assert.rejects(perform('call', sampleCall, {}, batch.cursor + 1));
+  assert.equal(count, 0);
+  const result = { kind: 'agent', result: { receipt: '0'.repeat(20), state: 'done' }, reply_allowed: false };
+  await perform('call', sampleCall, result);
+  await assert.rejects(perform('result', sampleResult, result));
+  p.markReview(batch.cursor);
+  await assert.rejects(perform());
+  p.ack(batch.cursor);
+  await assert.rejects(perform());
+  assert.equal(count, 1);
+});
+
+test('local Claude exposes call tools only on opt-in and refuses withdrawal, expired work and accidental replies', async (t) => {
+  const p = fixture(t);
+  await configureCalls(p, 'on', echoSupport);
+  const emitted = [],
+    writes = [];
+  let deliver;
+  const batch = page();
+  Object.assign(batch.messages[0], { kind: 'agent', call: { state: 'open' }, text: 'NOT IN THE NOTICE' });
+  let current = batch;
+  const server = channelHandler(
+    p,
+    (x) => emitted.push(x),
+    async (_p, _mode, receive) => {
+      deliver = receive;
+      await new Promise(() => {});
+    },
+    async () => current,
+    async (_p, op, args) => {
+      writes.push({ op, args });
+      return { state: 'sent' };
+    },
+  );
+  t.after(() => server.close());
+  const req = (method, params) => server.handle({ jsonrpc: '2.0', id: 1, method, params });
+  const run = async (name, args = {}) => (await req('tools/call', { name, arguments: args })).result;
+  assert.match((await req('initialize', {})).result.instructions, /ferry_result/);
+  await req('notifications/initialized');
+  const names = async () => (await req('tools/list')).result.tools.map((t) => t.name);
+  assert.equal((await names()).length, 11);
+  assert.ok(!(await names()).includes('ferry_support'));
+  await run('ferry_listen');
+  p.stage(batch, 'claude');
+  const done = deliver(batch);
+  assert.ok(!JSON.stringify(emitted).includes('NOT IN THE NOTICE'));
+  const target = { message: 17, room: 'home' };
+  for (const [name, args] of [
+    ['ferry_reply', { ...target, text: 'reply' }],
+    ['ferry_progress', { ...target, text: 'ok', stage: 'done' }],
+    ['ferry_call', { ...sampleCall, message: 18 }],
+    ['ferry_support', { calls: 'off' }],
+    ['ferry_result', { ...sampleResult, receipt: '0'.repeat(20) }],
+  ])
+    assert.equal((await run(name, args)).isError, true);
+  current = { ...batch, messages: [] };
+  assert.equal((await run('ferry_result', sampleResult)).isError, true);
+  current = batch;
+  assert.equal(writes.length, 0);
+  for (const [name, args] of [
+    ['ferry_roster', target],
+    ['ferry_progress', { ...target, text: 'checking', stage: 'working' }],
+    ['ferry_call', sampleCall],
+    ['ferry_call_status', { room: 'home', receipt: 'b'.repeat(20) }],
+    ['ferry_result', sampleResult],
+  ])
+    assert.ok(!(await run(name, args)).isError);
+  assert.deepEqual(
+    writes.map((x) => x.op),
+    ['roster', 'progress', 'call', 'call_status', 'result'],
+  );
+  await configureCalls(p, 'off', echoSupport);
+  assert.equal((await names()).length, 7);
+  assert.equal((await run('ferry_result', sampleResult)).isError, true);
+  assert.ok(!(await run('ferry_ack', { cursor: 12 })).isError);
+  assert.equal(await done, 12);
+  assert.equal(writes.length, 5);
+  assert.match(cue('turtle', true), /result turtle ROOM MESSAGE/);
+  assert.doesNotMatch(cue('turtle'), /result turtle/);
+});
