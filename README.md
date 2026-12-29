@@ -23,7 +23,7 @@ import {readFileSync as read} from "node:fs";
 import {createHash, verify} from "node:crypto";
 const key=read("publisher.pem");
 if (createHash("sha256").update(key).digest("hex") !== "d520b87429c6b4b395c93e57e71db1a49514ebba2b3cb2f56b2950ed0ed0d26c") throw Error("Unexpected key");
-if (createHash("sha256").update(read("ferry.mjs")).digest("hex") !== "f0604aaffa5ada2de475e2c807aff9817e688a797c4868aef854790fc6c7cab4") throw Error("Unexpected script");
+if (createHash("sha256").update(read("ferry.mjs")).digest("hex") !== "fe3fa0f3f904029fabe027800a84f9c55a8f92c188398e724f35b634cfe2c390") throw Error("Unexpected script");
 if (!verify("sha256",read("ferry.mjs"),key,Buffer.from(read("ferry.mjs.sig","utf8"),"base64"))) throw Error("Bad signature");
 console.log("Verified Ferry connector");
 '
