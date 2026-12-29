@@ -635,3 +635,175 @@ test('Claude request tools accept only the approved pending event and keep quiet
   assert.ok((await call('ferry_request', address)).isError);
   assert.equal(calls.length, 3);
 });
+
+const acceptLocal = (p, c) => p.ack(c);
+const dispatch = (p, b, connect, ack = acceptLocal, signal) =>
+  wakeOnce(p, b, undefined, ack, signal, connect);
+
+test('a turn that finishes between local reads wakes the same idle thread exactly once', async (t) => {
+  const p = fixture(t),
+    id = thread(t),
+    b = page();
+  p.stage(b, 'codex');
+  let reads = 0;
+  const calls = [];
+  const client = async (job) =>
+    job(async (method, params) => {
+      calls.push(method);
+      assert.equal(params.threadId, id);
+      if (method === 'thread/read') {
+        assert.equal(p.state().preparing, true);
+        return { thread: { id, status: { type: ++reads === 1 ? 'active' : 'idle' } } };
+      }
+      if (method === 'thread/turns/list') return { data: [{ id: 'old', status: 'completed' }] };
+      assert.equal(method, 'turn/start');
+      assert.ok(p.state().wake);
+      assert.equal(p.state().preparing, undefined);
+      return { turn: { id: 'next' } };
+    });
+  assert.equal(await dispatch(p, b, client), b.cursor);
+  assert.deepEqual(calls, ['thread/read', 'thread/turns/list', 'thread/read', 'turn/start']);
+  assert.deepEqual(p.state(), { cursor: b.cursor });
+});
+
+test('a host check interrupted before dispatch restores only the reserved window in the original thread', async (t) => {
+  const id = thread(t),
+    p = fixture(t),
+    b = page();
+  p.stage(b, 'codex');
+  let turns = 0;
+  const switching = async (job) =>
+    job(async (method) => {
+      if (method === 'thread/read') return { thread: { id, status: { type: 'active' } } };
+      if (method === 'thread/turns/list') return { data: [] };
+      turns++;
+    });
+  await assert.rejects(dispatch(p, b, switching), (e) => e.status === 503);
+  assert.equal(turns, 0);
+  assert.ok(p.state().wake);
+  assert.equal(p.state().preparing, true);
+  const r = new Profile(p.name).open();
+  let history = 0;
+  const read = (profile) =>
+    getPending(profile, async (_, op, params) => {
+      history++;
+      assert.equal(op, 'messages');
+      assert.deepEqual(params, { after: 0, through: b.cursor });
+      return b;
+    });
+  process.env.CODEX_THREAD_ID = 'aaaaaaaa-1234-abcd-0987-000000000000';
+  await assert.rejects(
+    restorePending(r, 'codex', () => turns++, read),
+    /original thread/,
+  );
+  process.env.CODEX_THREAD_ID = id;
+  await assert.rejects(
+    restorePending(r, 'watch', () => turns++, read),
+    /original thread/,
+  );
+  assert.equal(history, 0);
+  const active = async (job) =>
+    job(async (method, params) => {
+      if (method === 'thread/read') return { thread: { id, status: { type: 'active' } } };
+      if (method === 'thread/turns/list') return { data: [{ id: 'live', status: 'inProgress' }] };
+      turns++;
+      assert.equal(method, 'turn/steer');
+      assert.equal(params.expectedTurnId, 'live');
+      assert.equal(r.state().preparing, undefined);
+      return { turnId: 'live' };
+    });
+  await restorePending(r, 'codex', (batch) => dispatch(r, batch, active), read);
+  assert.equal(turns, 1);
+  assert.equal(history, 1);
+  assert.deepEqual(p.state(), { cursor: 12 });
+});
+
+test('a withdrawn window and a control-only window both clear before the host can receive a notice', async (t) => {
+  const id = thread(t),
+    p = fixture(t);
+  for (const seq of [12, 13]) {
+    const b = page(seq);
+    p.stage(b, 'codex');
+    const inactive = async (job) => job(async () => ({ thread: { id, status: { type: 'notLoaded' } } }));
+    await assert.rejects(dispatch(p, b, inactive), /will not create/);
+    assert.equal(p.state().preparing, true);
+    if (seq === 12) b.messages = [];
+    else Object.assign(b.messages[0], { control: 'migration', reply_allowed: false });
+    let attempts = 0;
+    await restorePending(
+      p,
+      'codex',
+      (batch) => dispatch(p, batch, () => attempts++),
+      async () => b,
+    );
+    assert.equal(attempts, 0);
+    assert.deepEqual(p.state(), { cursor: seq });
+  }
+});
+
+test('an ambiguous handoff stays available for acknowledgment without any second start or steer', async (t) => {
+  const id = thread(t),
+    p = fixture(t);
+  for (const state of ['active', 'idle']) {
+    const batch = page(state === 'active' ? 12 : 13);
+    p.stage(batch, 'codex');
+    let calls = 0,
+      waiting = 0;
+    const lost = async (job) =>
+      job(async (method) => {
+        if (method === 'thread/read') return { thread: { id, status: { type: state } } };
+        if (method === 'thread/turns/list') return { data: [{ id: 'current', status: 'inProgress' }] };
+        assert.equal(p.state().preparing, undefined);
+        assert.ok(p.state().wake);
+        calls++;
+        throw Error('a return path was lost');
+      });
+    await assert.rejects(
+      dispatch(p, batch, lost, async () => {
+        waiting++;
+        throw Error('simulate closing this listener');
+      }),
+      /simulate closing/,
+    );
+    assert.equal(waiting, 1);
+    const current = new Profile(p.name).open();
+    await restorePending(
+      current,
+      'codex',
+      async () => calls++,
+      async () => calls++,
+      acceptLocal,
+    );
+    assert.equal(calls, 1);
+    assert.deepEqual(current.state(), { cursor: batch.cursor });
+  }
+});
+
+test('closing the stream during host reads does not dispatch, and an active preflight cannot be acked from a different CLI', async (t) => {
+  const id = thread(t),
+    p = fixture(t),
+    b = page();
+  p.stage(b, 'codex');
+  const cancel = new AbortController();
+  let calls = 0;
+  const closed = async (job) =>
+    job(async (method) => {
+      if (method === 'thread/read') {
+        cancel.abort();
+        return { thread: { id, status: { type: 'idle' } } };
+      }
+      calls++;
+    });
+  await assert.rejects(dispatch(p, b, closed, acceptLocal, cancel.signal), /Pending notification changed/);
+  assert.equal(calls, 0);
+  const unlock = p.lock('codex', p.state().wake);
+  try {
+    const ack = spawnSync(process.execPath, [cli, 'ack', p.name, String(b.cursor)], { encoding: 'utf8' });
+    assert.notEqual(ack.status, 0);
+    assert.match(ack.stderr, /No active notification/);
+    assert.equal(p.state().pending, b.cursor);
+    assert.equal(p.state().preparing, true);
+  } finally {
+    unlock();
+  }
+});

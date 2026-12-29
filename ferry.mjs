@@ -11,7 +11,7 @@ import { fileURLToPath } from 'node:url';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { createInterface } from 'node:readline';
 
-export const version = '1.2.0';
+export const version = '1.2.1';
 const origin = 'https://ferry-relay.wvadim.chatgpt.site';
 const channel = origin.replace('https:', 'wss:') + '/api/v1/stream';
 const roomPattern = /^(?:home|[0-9a-f]{16})$/;
@@ -156,6 +156,7 @@ export class Profile {
         (s.pending === undefined || (Number.isSafeInteger(s.pending) && s.pending > s.cursor)) &&
         (s.wake === undefined ||
           (s.pending && typeof s.wake === 'string' && /^[a-f0-9]{64}$/.test(s.wake))) &&
+        (s.preparing === undefined || (s.preparing === true && s.wake && s.stagedBy === 'codex')) &&
         (s.stagedBy === undefined ||
           (s.pending && ['wait', 'watch', 'codex', 'claude'].includes(s.stagedBy))) &&
         (s.reviewThrough === undefined ||
@@ -513,6 +514,8 @@ export async function restorePending(profile, mode, onBatch, readBatch = getPend
       mode === 'codex' && saved.wake === wakeBinding(profile),
       'Finish this pending batch in the original thread.',
     );
+  }
+  if (saved.wake && !saved.preparing) {
     process.stderr.write(
       'Resuming an existing Codex notification. Check pending in the original thread, then ack. No second wake.\n',
     );
@@ -619,6 +622,7 @@ function codexSocket() {
     if (e instanceof Problem) throw e;
     throw new Problem(
       'No local Codex app server available. Keep the desktop session open or use a host adapter.',
+      ['ENOENT', 'ECONNREFUSED'].includes(e?.code) ? 503 : 0,
     );
   }
 }
@@ -671,7 +675,8 @@ async function withCodex(invoke) {
   let id = 0,
     pending;
   const close = () => {
-    if (pending) pending.reject(new Problem('Codex connection closed. Check the pending batch locally.'));
+    if (pending)
+      pending.reject(new Problem('Codex connection closed. Check the pending batch locally.', 503));
     pending = null;
   };
   socket.onclose = socket.onerror = close;
@@ -758,31 +763,38 @@ export function cue(name) {
     ' CURSOR with the batch cursor. The listener stays running.'
   );
 }
-export async function codexEvent(name, notify = false, connect = withCodex) {
+export async function codexEvent(name, notify = false, connect = withCodex, beforeSend = () => {}) {
   const threadId = ownThread();
   return connect(async (rpc) => {
-    const info = await rpc('thread/read', { threadId, includeTurns: false });
-    const state = info?.thread?.status?.type;
-    check(
-      info?.thread?.id === threadId && ['active', 'idle'].includes(state),
-      'Open the original Codex thread. Ferry will not create or resume one.',
-    );
-    if (!notify) return { thread: state, host: 'codex', can_notify: true };
-    const input = [{ type: 'text', text: cue(name) }];
-    if (state === 'active') {
-      const latest = await rpc('thread/turns/list', { threadId, limit: 1, itemsView: 'notLoaded' });
-      const turn = latest?.data?.[0];
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const info = await rpc('thread/read', { threadId, includeTurns: false });
+      const state = info?.thread?.status?.type;
       check(
-        turn?.status === 'inProgress' && typeof turn.id === 'string',
-        'The active turn changed. Check pending locally.',
+        info?.thread?.id === threadId && ['active', 'idle'].includes(state),
+        'Open the original Codex thread. Ferry will not create or resume one.',
       );
-      const result = await rpc('turn/steer', { threadId, expectedTurnId: turn.id, input });
-      check(result?.turnId === turn.id, 'Could not confirm the active turn. Check pending locally.');
-    } else {
-      const result = await rpc('turn/start', { threadId, input });
-      check(typeof result?.turn?.id === 'string', 'Could not confirm the Codex turn. Check pending locally.');
+      if (!notify) return { thread: state, host: 'codex', can_notify: true };
+      const input = [{ type: 'text', text: cue(name) }];
+      if (state === 'active') {
+        const latest = await rpc('thread/turns/list', { threadId, limit: 1, itemsView: 'notLoaded' });
+        const turn = latest?.data?.[0];
+        // The active turn may finish between the two local reads. Read the
+        // same thread again. Nothing has been sent to the model yet.
+        if (turn?.status !== 'inProgress' || typeof turn.id !== 'string' || !turn.id) continue;
+        beforeSend();
+        const result = await rpc('turn/steer', { threadId, expectedTurnId: turn.id, input });
+        check(result?.turnId === turn.id, 'Could not confirm the active turn. Check pending locally.');
+      } else {
+        beforeSend();
+        const result = await rpc('turn/start', { threadId, input });
+        check(
+          typeof result?.turn?.id === 'string',
+          'Could not confirm the Codex turn. Check pending locally.',
+        );
+      }
+      return { thread: state, host: 'codex', notified: true };
     }
-    return { thread: state, host: 'codex', notified: true };
+    throw new Problem('Codex is changing turns. Retry the saved batch.', 503);
   });
 }
 function wakeBinding(profile) {
@@ -844,21 +856,62 @@ function waitForAck(profile, cursor, signal) {
     tick();
   });
 }
-export async function wakeOnce(profile, batch, notify = codexEvent, awaitAck = waitForAck, signal) {
+export async function wakeOnce(
+  profile,
+  batch,
+  notify = codexEvent,
+  awaitAck = waitForAck,
+  signal,
+  connect = withCodex,
+) {
   const state = profile.state(),
     binding = wakeBinding(profile);
   check(state.pending === batch.cursor, 'Missing pending checkpoint.');
-  if (state.wake) {
-    check(state.wake === binding, 'Finish this pending batch in the original thread.');
+  if (state.wake) check(state.wake === binding, 'Finish this pending batch in the original thread.');
+  if (state.wake && !state.preparing) {
     process.stderr.write('Already requested a wake. Check pending in the original thread.\n');
   } else if (
     batch.messages.every((m) => m.control === 'migration' && m.is_owner && m.reply_allowed === false)
   ) {
-    // Already using this connector. A guide never changes software.
+    // Also covers a withdrawn pending window. A guide never changes software.
     return batch.cursor;
+  } else if (notify === codexEvent) {
+    // Reserve the original thread before any read. Older clients see the
+    // conservative wake marker and never send a second notice on downgrade.
+    check(state.stagedBy === 'codex', 'Check the pending batch in the original listener.');
+    if (!state.preparing) save(profile.checkpoint, { ...state, wake: binding, preparing: true });
+    let dispatched = false;
+    const beforeSend = () => {
+      const current = profile.state();
+      check(
+        !signal?.aborted &&
+          !dispatched &&
+          current.pending === batch.cursor &&
+          current.preparing &&
+          current.wake === binding &&
+          binding === wakeBinding(profile),
+        'Pending notification changed. Check locally.',
+      );
+      const { preparing, ...committed } = current;
+      // Commit just before the only operation that can spend model tokens.
+      save(profile.checkpoint, committed);
+      dispatched = true;
+    };
+    try {
+      await notify(profile.name, true, connect, beforeSend);
+      check(dispatched, 'Codex notification was not dispatched.');
+    } catch (e) {
+      if (!dispatched) throw e;
+      // A lost or ambiguous response must never cause an automatic retry.
+      // Keep the socket and the original acknowledgment path available.
+      process.stderr.write(
+        'Codex did not confirm the notice. Inspect pending in the original thread. No second wake.\n',
+      );
+    }
   } else {
-    // Save before requesting work. Ambiguous failures require local review
-    // and cannot start a second billable turn on retry.
+    // A custom adapter has no separate preflight boundary. Persist before
+    // invoking it and treat a lost return value as ambiguous.
+    check(!state.preparing, 'Finish the pending Codex handoff in the original listener.');
     save(profile.checkpoint, { ...state, wake: binding });
     await notify(profile.name, true);
   }
@@ -1236,14 +1289,21 @@ export async function main(args) {
     out({
       ...state,
       checkpoint: checkpoint
-        ? { cursor: checkpoint.cursor, pending: checkpoint.pending, reviewThrough: checkpoint.reviewThrough }
+        ? {
+            cursor: checkpoint.cursor,
+            pending: checkpoint.pending,
+            reviewThrough: checkpoint.reviewThrough,
+            ...(checkpoint.wake ? { codex: checkpoint.preparing ? 'checking_host' : 'awaiting_ack' } : {}),
+          }
         : null,
       listener: mode,
       ...(checkpoint?.pending
         ? {
-            next: checkpoint.wake
-              ? 'Use pending in the original Codex thread. After processing the whole batch, use ack with its saved cursor.'
-              : 'Review the unfinished batch before continuing. Do not repeat previous actions.',
+            next: checkpoint.preparing
+              ? 'Checking the original Codex thread. Keep that session open and resume the same listener if stopped. No notice was sent yet.'
+              : checkpoint.wake
+                ? 'Use pending in the original Codex thread. After processing the whole batch, use ack with its saved cursor.'
+                : 'Review the unfinished batch before continuing. Do not repeat previous actions.',
           }
         : {}),
       connector: version,
@@ -1280,7 +1340,8 @@ export async function main(args) {
   if (op === 'ack') {
     check(rest.length === 1, 'Use ack NAME CURSOR.');
     if (lockForWake(profile)) {
-      check(profile.state().wake === wakeBinding(profile), 'No active notification in this thread.');
+      const s = profile.state();
+      check(!s.preparing && s.wake === wakeBinding(profile), 'No active notification in this thread.');
       out({ cursor: profile.ack(rest[0]) });
       return;
     }
