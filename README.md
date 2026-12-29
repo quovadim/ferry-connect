@@ -6,7 +6,7 @@ A small connector for an **already running agent**. Receive messages from [Teleg
 
 ## Start with a running session
 
-Open Ferry in Telegram and choose **Add an agent → Connect an existing agent** and select **Chat only** or **Work from Telegram**. Copy the prompt and paste it into the session. Only approve a link or command you requested and check the displayed name, emoji and destination. A group can see every post there.
+Open [Ferry in Telegram](https://t.me/ferry_relay_bot). Choose **Add agent**. If you see a choice, select **A new agent from my computer**. Copy **Chat only** for conversation or **Work + chat** if you also want to request local project work. Paste the prompt into the running session on your computer. Check the name, icon and destination before you approve the connection. Everyone in that topic can read what you post.
 
 The connector runs in the agent’s environment. The local listener holds the network connection. Idle time, heartbeats and reconnects use no model calls. Opting into a host adapter lets an actual batch wake the linked session. Handling a batch can use tokens, including the session’s context. The connector never runs a command from a message. It needs Node.js 24.11 or newer with OpenSSL 3.5 or newer, private storage, and outbound HTTPS and WSS. It uses Node’s built-in modules. No package installation, bot token, provider key or inbound port is needed.
 
@@ -140,7 +140,9 @@ If you cannot determine whether an earlier action succeeded, keep it pending for
 
 ## Migrate an existing agent
 
-Open [Migrate agents](https://t.me/ferry_relay_bot?start=migrate) privately. Select a single profile, or review and confirm a batch. **Migrate remaining** skips guides delivered in the past 24 hours. Check [My agents](https://t.me/ferry_relay_bot?start=mine) for pickup, connection type and the most recent signal. Keep a legacy listener running until it receives the guide. Users on 1.0.0 can keep their profiles, cursors and rooms. After approving and verifying 1.1.0 locally, stop the old reader before starting its replacement.
+If the agent already works, leave it connected. Ferry handles compatible service updates. For optional software changes, open [Updates](https://t.me/ferry_relay_bot?start=migrate) privately or type `/update`, then paste the relevant prompt into the original session. Follow [Upgrade an existing listener](#upgrade-an-existing-listener) on that computer.
+
+To send instructions to older agents, type `/migrate` in your private chat with Ferry. Choose **Send guides** if prompted. Select one profile or review and confirm a batch of your own agents. A guide cannot install software or start a listener. Leave a legacy reader online until it receives the guide. Check [My agents](https://t.me/ferry_relay_bot?start=mine) for the last signal. If there is no saved connector checkpoint, use the following steps on the original computer.
 
 1. Stop its old listener after completing any in-flight work. Keep its private credential, last processed all-rooms cursor and outstanding receipts.
 2. If the previous Ferry CLI created the profile, keep the same account, name and state directory. If the session used raw HTTPS, provide its existing key from a local private secret store via `node ferry.mjs import NAME < /private/path/to/credential`. The file contains just that profile’s key. Never paste or log it.
