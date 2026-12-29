@@ -1046,3 +1046,167 @@ test('the idle-only lock binds the initial checkpoint before the first local rea
   p.stage(page(b.cursor + 1), 'codex');
   assert.equal(p.state().whenIdle, undefined);
 });
+
+test('a brief local thread outage before or during an idle-only wait rechecks the saved window', async (t) => {
+  const id = thread(t);
+  const p = fixture(t);
+  const cases = [
+    ['systemError', 'notLoaded', 'systemError', 'idle', 'idle'],
+    ['active', 'systemError', 'active', 'notLoaded', 'idle', 'idle'],
+    ['active', 'idle', 'notLoaded', 'idle', 'idle'],
+  ];
+  for (const [i, states] of cases.entries()) {
+    const calls = [];
+    const b = page(12 + i);
+    p.stage(b, 'codex');
+    let pauses = 0,
+      refreshes = 0;
+    const idleReads = states.filter((s) => s === 'idle').length;
+    const checks = states.length;
+    const host = queueHost(id, states, calls, () => {
+      assert.equal(p.state().preparing, undefined);
+      assert.equal(refreshes, idleReads - 1);
+    });
+    const ack = await wakeOnce(p, b, undefined, acceptLocal, undefined, host, {
+      whenIdle: true,
+      pause: async (ms) => {
+        assert.equal(ms, 10000);
+        assert.equal(p.state().pending, b.cursor);
+        assert.ok(p.state().preparing && p.state().whenIdle);
+        pauses++;
+      },
+      refresh: async (current) => {
+        assert.equal(current.state().pending, b.cursor);
+        refreshes++;
+        return b;
+      },
+    });
+    assert.equal(ack, b.cursor);
+    assert.equal(pauses, checks - idleReads);
+    assert.deepEqual(calls, [...Array(checks).fill('thread/read'), 'turn/start']);
+    assert.deepEqual(p.state(), { cursor: b.cursor });
+  }
+});
+
+test('four unavailable queue reads stop safely and preserve the exact original batch on restart', async (t) => {
+  const id = thread(t),
+    p = fixture(t),
+    b = page(),
+    calls = [];
+  p.stage(b, 'codex');
+  let pauses = 0;
+  const host = queueHost(id, ['notLoaded', 'systemError', 'notLoaded', 'systemError'], calls);
+  await assert.rejects(
+    wakeOnce(p, b, undefined, acceptLocal, undefined, host, {
+      whenIdle: true,
+      pause: async (ms) => {
+        assert.equal(ms, 10000);
+        pauses++;
+      },
+      refresh: () => assert.fail('no relay read while the local thread is unavailable'),
+    }),
+    (e) => e.status === 0 && /original Codex thread.*pending/i.test(e.message),
+  );
+  assert.equal(pauses, 3);
+  assert.deepEqual(calls, Array(4).fill('thread/read'));
+  assert.ok(p.state().preparing && p.state().whenIdle);
+  assert.equal(p.state().cursor, 0);
+  assert.equal(p.state().pending, b.cursor);
+  const again = new Profile(p.name).open();
+  let resumeReads = 0;
+  await restorePending(
+    again,
+    'codex',
+    (batch) => wakeOnce(again, batch, undefined, acceptLocal, undefined, queueHost(id, ['idle'], calls)),
+    async (current) => {
+      assert.equal(current.state().pending, b.cursor);
+      resumeReads++;
+      return b;
+    },
+  );
+  assert.equal(resumeReads, 1);
+  assert.deepEqual(calls, [...Array(5).fill('thread/read'), 'turn/start']);
+  assert.deepEqual(p.state(), { cursor: b.cursor });
+});
+
+test('loss of access during a queue outage cannot dispatch, and new work waits outside the window', async (t) => {
+  const id = thread(t),
+    p = fixture(t),
+    b = page(),
+    calls = [];
+  p.stage(b, 'codex');
+  const host = queueHost(id, ['active', 'systemError', 'idle'], calls);
+  let reads = 0;
+  const cursor = await wakeOnce(p, b, undefined, acceptLocal, undefined, host, {
+    whenIdle: true,
+    pause: async () => {},
+    refresh: (current) =>
+      getPending(current, async (_, op, args) => {
+        assert.equal(op, 'messages');
+        assert.deepEqual(args, { after: 0, through: b.cursor });
+        reads++;
+        return { cursor: args.after, messages: [] };
+      }),
+  });
+  assert.equal(cursor, b.cursor);
+  assert.equal(reads, 1);
+  assert.deepEqual(calls, Array(3).fill('thread/read'));
+  assert.equal(p.state().pending, b.cursor);
+  p.ack(cursor);
+  assert.deepEqual(p.state(), { cursor: b.cursor });
+});
+
+test('only a verified queue probe may defer an unavailable thread', async (t) => {
+  const id = thread(t);
+  const p = fixture(t),
+    b = page();
+  p.stage(b, 'codex');
+  const pause = () => assert.fail('unexpected retry');
+  for (const [key, type] of [
+    [id + '-other', 'notLoaded'],
+    [id, 'unexpected'],
+    [undefined, 'systemError'],
+  ]) {
+    const bad = (job) =>
+      job(async (method) => {
+        assert.equal(method, 'thread/read');
+        return { thread: { id: key, status: { type } } };
+      });
+    await assert.rejects(
+      wakeOnce(p, b, undefined, acceptLocal, undefined, bad, { whenIdle: true, pause }),
+      /will not create/,
+    );
+  }
+  const initial = queueHost(id, ['notLoaded', 'systemError'], []);
+  await assert.rejects(codexEvent(p.name, false, initial), /will not create/);
+  await assert.rejects(codexEvent(p.name, true, initial), /will not create/);
+  assert.ok(p.state().preparing && p.state().whenIdle);
+});
+
+test('an idle observation between failed final checks cannot give the queue unlimited retries', async (t) => {
+  const id = thread(t),
+    p = fixture(t),
+    b = page(),
+    calls = [];
+  p.stage(b, 'codex');
+  const states = ['systemError', 'idle', 'notLoaded', 'idle', 'systemError', 'idle', 'notLoaded'];
+  let local = 0,
+    remote = 0;
+  await assert.rejects(
+    wakeOnce(p, b, undefined, acceptLocal, undefined, queueHost(id, states, calls), {
+      whenIdle: true,
+      pause: async () => {
+        local++;
+      },
+      refresh: async () => {
+        remote++;
+        return b;
+      },
+    }),
+    /still pending/,
+  );
+  assert.equal(local, 3);
+  assert.equal(remote, 3);
+  assert.deepEqual(calls, Array(7).fill('thread/read'));
+  assert.deepEqual([p.state().cursor, p.state().pending, p.state().preparing], [0, b.cursor, true]);
+});

@@ -11,7 +11,7 @@ import { fileURLToPath } from 'node:url';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { createInterface } from 'node:readline';
 
-export const version = '1.3.0';
+export const version = '1.3.1';
 const origin = 'https://ferry-relay.wvadim.chatgpt.site';
 const channel = origin.replace('https:', 'wss:') + '/api/v1/stream';
 const roomPattern = /^(?:home|[0-9a-f]{16})$/;
@@ -796,8 +796,13 @@ export async function codexEvent(
     for (let attempt = 0; attempt < 2; attempt++) {
       const info = await rpc('thread/read', { threadId, includeTurns: false });
       const state = info?.thread?.status?.type;
+      const sameThread = info?.thread?.id === threadId;
+      // A queued listener may outlive a temporary loss of the loaded
+      // thread. Only observe it. Never load, resume or change the target.
+      if (whenIdle && sameThread && (state === 'notLoaded' || state === 'systemError'))
+        return { thread: state, host: 'codex', can_notify: false, deferred: true };
       check(
-        info?.thread?.id === threadId && ['active', 'idle'].includes(state),
+        sameThread && ['active', 'idle'].includes(state),
         'Open the original Codex thread. Ferry will not create or resume one.',
       );
       if (!notify) return { thread: state, host: 'codex', can_notify: true };
@@ -941,12 +946,25 @@ export async function wakeOnce(
     try {
       // Opt-in queue. Only probe the local host while a real batch is
       // waiting. Never keep a host RPC open across a delay or a relay read.
-      while ((await notify(profile.name, true, connect, beforeSend, idleOnly)).deferred) {
+      let unavailable = 0;
+      const probe = async (dispatch) => {
+        const result = await notify(profile.name, dispatch, connect, beforeSend, idleOnly);
+        // A single idle read can race the final preflight. Reset the
+        // allowance only after seeing normal work again. A dispatch
+        // always commits the wake marker first and is never retried.
+        if (result.thread === 'active') unavailable = 0;
+        if (result.can_notify === false && ++unavailable > 3)
+          throw new Problem(
+            'Reopen the original Codex thread and restart its listener. The batch is still pending.',
+          );
+        return result;
+      };
+      while ((await probe(true)).deferred) {
         do {
           verifyPending();
           await pause(10000, undefined, { signal });
           verifyPending();
-        } while ((await notify(profile.name, false, connect)).thread === 'active');
+        } while ((await probe(false)).thread !== 'idle');
         // A permission, topic or open request may have changed during the
         // wait. Recheck only this window. The next dispatch checks the
         // exact thread again in case a new local turn started meanwhile.
