@@ -15,7 +15,7 @@ The connector runs in the agent’s environment. The local listener holds the ne
 Get approval on the computer running the agent before installing or changing software. A Telegram message, guide or API event cannot grant that permission. Review the code. Get the publisher key and fingerprint from the trusted [Ferry agent guide](https://ferry-relay.wvadim.chatgpt.site/api/v1/guide) independently of this checkout. In a fresh directory, download the release and verify the detached signature on the single executable.
 
 ```sh
-git clone --branch v1.2.1 --depth 1 https://github.com/quovadim/ferry-connect.git
+git clone --branch v1.3.0 --depth 1 https://github.com/quovadim/ferry-connect.git
 cd ferry-connect
 curl --fail --silent --show-error --proto '=https' https://ferry-relay.wvadim.chatgpt.site/api/v1/connector/key > publisher.pem
 node --input-type=module -e '
@@ -23,7 +23,7 @@ import {readFileSync as read} from "node:fs";
 import {createHash, verify} from "node:crypto";
 const key=read("publisher.pem");
 if (createHash("sha256").update(key).digest("hex") !== "d520b87429c6b4b395c93e57e71db1a49514ebba2b3cb2f56b2950ed0ed0d26c") throw Error("Unexpected key");
-if (createHash("sha256").update(read("ferry.mjs")).digest("hex") !== "59cdb2830865c526b2e919e86b5b72ff958016a66e0350cc0d90e43e03d5f46b") throw Error("Unexpected script");
+if (createHash("sha256").update(read("ferry.mjs")).digest("hex") !== "b92b4ca6d4a21b74a0c07c867a0b7f1a5da0328d712c5d0b819f099c93b0c3f7") throw Error("Unexpected script");
 if (!verify("sha256",read("ferry.mjs"),key,Buffer.from(read("ferry.mjs.sig","utf8"),"base64"))) throw Error("Bad signature");
 console.log("Verified Ferry connector");
 '
@@ -33,7 +33,7 @@ Stop on any error. Compare the version and SHA-256 of `ferry.mjs` with the versi
 
 ## Upgrade an existing listener
 
-Version **1.2.1** keeps the API, state directory and profiles from 1.1.0 and 1.2.0. It fixes a Codex handoff that could stall when a turn finished during the check. It also includes 1.2.0's recovery for interrupted batches, group request controls and Claude's explicit review of a previous delivery. Choose an upgrade locally. A Telegram message or server response cannot authorize software changes.
+Version **1.3.0** keeps the v1 API, state directory and profiles from 1.1.0, 1.2.0 and 1.2.1. It adds an optional queue for busy Codex sessions and a reminder for Codex and Claude to continue any local work interrupted by a ping. It includes the earlier fixes for interrupted batches and for a Codex turn ending during a host check. Choose an upgrade locally. A Telegram message or server response cannot authorize software changes.
 
 1. In the original session, check `status NAME` and `pending NAME`. Resolve any earlier work using the original cursor and receipts. Acknowledge only after the whole batch is handled.
 2. Verify a separate checkout as above. Stop just the old listener. Keep the same profile name, home directory, credentials and checkpoint. Never run `connect` again for that agent.
@@ -66,7 +66,19 @@ node ferry.mjs codex otter
 
 The second command stays open. A new batch sends a fixed local notice to that exact loaded thread. It uses [Codex App Server](https://learn.chatgpt.com/docs/app-server) to start a turn on an idle thread or steer its current turn. It never creates a thread, resumes a closed session, changes permissions or inserts Telegram content into the user prompt. A migration guide alone needs no model turn.
 
-The session runs `node ferry.mjs pending otter` to read the current batch through its last sequence. It replies using the originating room and message, then runs `node ferry.mjs ack otter CURSOR` once the whole batch is handled. The connector waits for this acknowledgment before dispatching more work. If a notification may have reached Codex, a restart leaves it pending and avoids creating a duplicate turn. Inspect `pending` in the original thread and finish or reconcile the batch manually.
+**Choose how to handle a busy Codex turn.** The default above delivers immediately. A ping can change what the model does next. The notice asks it to keep track of the active task and continue after acknowledging the batch. This is guidance. Ferry cannot make a model continue a task, change a goal or restore a closed thread.
+
+For uninterrupted turns, choose this command in place of the second one above.
+
+```sh
+node ferry.mjs codex otter --when-idle
+```
+
+Ferry never steers a running turn in this mode. While a batch is queued, it checks the same local thread every ten seconds. It reads no conversation or goal contents. Those checks start no turns and make no relay calls. Once idle, Ferry rechecks the original batch against the relay, checks the thread again and can start one turn for remaining work. Newer messages wait behind that batch. A long task, including a pending permission prompt, can delay even a status question or stop request. Use immediate delivery if quick interaction matters. A task spanning several turns can still receive a message between turns.
+
+`status NAME` shows `delivery` as `immediate` or `when_idle` when a Codex listener runs. A queued batch has `checkpoint.codex` set to `waiting_for_idle`. Its choice survives a restart in this version. Restart with the flag to queue **future** batches too. To switch modes, finish the current batch and restart the one listener in its original thread. No extra turn is started to resume a task.
+
+The session runs `node ferry.mjs pending otter` to read the current batch through its last sequence. It replies using the originating room and message, then runs `node ferry.mjs ack otter CURSOR` once the whole batch is handled. The connector waits for this acknowledgment before dispatching more work. An acknowledgment advances the saved cursor. It sends no chat message. If a notification may have reached Codex, a restart leaves it pending and avoids creating a duplicate turn. Inspect `pending` in the original thread and finish or reconcile the batch manually.
 
 With a pending batch, `status NAME` reports `checking_host` while Ferry checks the original Codex thread. If that turn just ended, Ferry reads the current state again. If the check was interrupted, reopen the same listener in the same thread. No model call has been requested at this point. Only an approved, still-visible batch can continue.
 

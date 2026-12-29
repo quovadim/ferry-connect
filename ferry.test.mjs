@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import { createHmac } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
@@ -254,6 +255,9 @@ test('only the loaded local thread receives a fixed notice with no Telegram text
     ['thread/read', 'thread/turns/list', 'turn/steer'],
   );
   assert.ok(!JSON.stringify(calls).includes('REMOTE_CONTENT'));
+  assert.match(calls.at(-1).params.input[0].text, /ongoing local task/);
+  assert.match(calls.at(-1).params.input[0].text, /continue its next unfinished step now/);
+  assert.match(calls.at(-1).params.input[0].text, /Respect pauses/);
   type = 'idle';
   calls = [];
   await codexEvent(p.name, true, client);
@@ -330,7 +334,9 @@ test('Claude channel is opt-in and carries a fixed notification, typed pending t
   assert.ok((await call('ferry_reply', { room: 'wrong', message: 17, text: 'no' })).isError);
   assert.ok((await call('ferry_ack', { cursor: 3 })).isError);
   assert.equal(p.state().cursor, 0);
-  await call('ferry_ack', { cursor: 77 });
+  assert.match(events[0].params.content, /continue its next unfinished step now/);
+  const ack = await call('ferry_ack', { cursor: 77 });
+  assert.match(JSON.parse(ack.content[0].text).next, /Respect pauses/);
   assert.equal(await done, 77);
   assert.equal(p.state().cursor, 77);
   server.close();
@@ -806,4 +812,237 @@ test('closing the stream during host reads does not dispatch, and an active pref
   } finally {
     unlock();
   }
+});
+
+function queueHost(id, states, calls, afterDispatch = () => {}) {
+  return async (job) =>
+    job(async (method, params) => {
+      calls.push(method);
+      if (method === 'thread/read') {
+        assert.deepEqual(params, { threadId: id, includeTurns: false });
+        assert.ok(states.length, 'unexpected local check');
+        return { thread: { id, status: { type: states.shift() } } };
+      }
+      assert.equal(method, 'turn/start');
+      assert.deepEqual(params, { threadId: id, input: [{ type: 'text', text: cue('turtle') }] });
+      afterDispatch();
+      return { turn: { id: 'next' } };
+    });
+}
+test('idle-only delivery waits locally, rechecks the exact batch and never steers through a race', async (t) => {
+  const p = fixture(t),
+    id = thread(t),
+    b = page(),
+    calls = [];
+  b.messages[0].text = 'REMOTE_CONTENT';
+  p.stage(b, 'codex');
+  let sleeps = 0,
+    refreshes = 0;
+  const states = ['active', 'active', 'idle', 'active', 'idle', 'idle'];
+  const host = queueHost(id, states, calls);
+  const controller = new AbortController();
+  const result = await wakeOnce(p, b, undefined, acceptLocal, controller.signal, host, {
+    whenIdle: true,
+    pause: async (ms, value, { signal }) => {
+      assert.equal(ms, 10000);
+      assert.equal(signal, controller.signal);
+      assert.equal(refreshes, sleeps >= 2 ? 1 : 0);
+      assert.equal(p.state().whenIdle, true);
+      assert.equal(p.state().preparing, true);
+      sleeps++;
+    },
+    refresh: (current) =>
+      getPending(current, async (_, op, params) => {
+        assert.equal(op, 'messages');
+        assert.deepEqual(params, { after: 0, through: b.cursor });
+        refreshes++;
+        return b;
+      }),
+  });
+  assert.equal(result, b.cursor);
+  assert.equal(sleeps, 3);
+  assert.equal(refreshes, 2);
+  assert.deepEqual(calls, [...Array(6).fill('thread/read'), 'turn/start']);
+  assert.deepEqual(p.state(), { cursor: b.cursor });
+});
+
+test('an aborted wait survives restart in the same thread, without steering or waking for withdrawn work', async (t) => {
+  const p = fixture(t),
+    id = thread(t),
+    b = page(),
+    calls = [];
+  p.stage(b, 'codex');
+  const ctl = new AbortController();
+  const host = queueHost(id, ['active', 'active', 'idle'], calls);
+  await assert.rejects(
+    wakeOnce(p, b, undefined, acceptLocal, ctl.signal, host, {
+      whenIdle: true,
+      pause: async () => ctl.abort(),
+    }),
+    /Pending notification changed/,
+  );
+  assert.equal(p.state().whenIdle, true);
+  const current = new Profile(p.name).open();
+  const other = process.env.CODEX_THREAD_ID;
+  process.env.CODEX_THREAD_ID = '11111111-1111-4111-8111-111111111111';
+  try {
+    await assert.rejects(
+      restorePending(current, 'codex', null, async () => b),
+      /original thread/,
+    );
+  } finally {
+    process.env.CODEX_THREAD_ID = other;
+  }
+  let waits = 0;
+  await restorePending(
+    current,
+    'codex',
+    (batch) =>
+      wakeOnce(current, batch, undefined, acceptLocal, undefined, host, {
+        pause: async () => {
+          waits++;
+        },
+        refresh: (profile) => getPending(profile, async () => ({ cursor: 0, messages: [] })),
+      }),
+    async () => b,
+  );
+  assert.equal(waits, 1);
+  assert.deepEqual(calls, Array(3).fill('thread/read'));
+  assert.deepEqual(current.state(), { cursor: b.cursor });
+});
+
+test('revalidation failures leave the queue pending without a turn or a skipped checkpoint', async (t) => {
+  const p = fixture(t),
+    id = thread(t),
+    b = page(),
+    calls = [];
+  p.stage(b, 'codex');
+  for (const refresh of [
+    async () => page(99),
+    async () => {
+      throw Error('revoked');
+    },
+  ]) {
+    const host = queueHost(id, ['active', 'idle'], calls);
+    await assert.rejects(
+      wakeOnce(p, b, undefined, acceptLocal, undefined, host, {
+        whenIdle: true,
+        pause: async () => {},
+        refresh,
+      }),
+      /checkpoint changed|revoked/,
+    );
+    assert.equal(p.state().whenIdle, true);
+    assert.equal(p.state().pending, b.cursor);
+    assert.equal(p.state().cursor, 0);
+  }
+  assert.deepEqual(calls, Array(4).fill('thread/read'));
+});
+
+test('one idle dispatch with a lost result stays pending for the original ack and a local reminder', async (t) => {
+  const p = fixture(t),
+    id = thread(t),
+    b = page(),
+    calls = [];
+  p.stage(b, 'codex');
+  const host = queueHost(id, ['idle'], calls, () => {
+    throw Error('lost response');
+  });
+  await assert.rejects(
+    wakeOnce(
+      p,
+      b,
+      undefined,
+      async () => {
+        throw Error('waiting');
+      },
+      undefined,
+      host,
+      {
+        whenIdle: true,
+        pause: async () => assert.fail(),
+        refresh: async () => assert.fail(),
+      },
+    ),
+    /waiting/,
+  );
+  const lock = p.lock('codex', p.state().wake);
+  try {
+    assert.equal(p.state().whenIdle, undefined);
+    assert.equal(p.state().preparing, undefined);
+    await restorePending(
+      p,
+      'codex',
+      () => assert.fail(),
+      () => assert.fail(),
+      async () => {
+        const ack = spawnSync(process.execPath, [cli, 'ack', p.name, String(b.cursor)], { encoding: 'utf8' });
+        assert.equal(ack.status, 0);
+        assert.deepEqual(JSON.parse(ack.stdout), { cursor: b.cursor });
+        assert.match(ack.stderr, /continue its next unfinished step now/);
+        return b.cursor;
+      },
+    );
+    assert.deepEqual(calls, ['thread/read', 'turn/start']);
+    assert.deepEqual(p.state(), { cursor: b.cursor });
+  } finally {
+    lock();
+  }
+});
+
+test('idle delivery is a local option on codex only and accepts no thread argument', (t) => {
+  const p = fixture(t);
+  for (const args of [
+    ['codex-check', p.name, '--when-idle'],
+    ['codex', p.name, '--when-idle', 'other'],
+    ['codex', p.name, '--nope'],
+  ]) {
+    const proc = spawnSync(process.execPath, [cli, ...args], { encoding: 'utf8' });
+    assert.notEqual(proc.status, 0);
+    assert.match(proc.stderr, /Do not supply a thread ID/);
+    assert.deepEqual(p.state(), { cursor: 0 });
+  }
+});
+
+test('the idle-only lock binds the initial checkpoint before the first local read', async (t) => {
+  const p = fixture(t),
+    id = thread(t),
+    b = page(),
+    calls = [];
+  const binding = createHmac('sha256', p.key)
+    .update('codex/' + id)
+    .digest('hex');
+  assert.throws(() => p.lock('codex', 'wrong', true), /linked/);
+  const close = p.lock('codex', binding, true);
+  try {
+    p.stage(b, 'codex');
+    assert.equal(p.state().whenIdle, true);
+    assert.equal(p.state().wake, binding);
+    assert.equal(p.state().preparing, true);
+  } finally {
+    close();
+  }
+  const again = new Profile(p.name).open();
+  await restorePending(
+    again,
+    'codex',
+    (batch) =>
+      wakeOnce(
+        again,
+        batch,
+        undefined,
+        acceptLocal,
+        undefined,
+        queueHost(id, ['active', 'idle', 'idle'], calls),
+        {
+          pause: async () => {},
+          refresh: async () => b,
+        },
+      ),
+    async () => b,
+  );
+  assert.deepEqual(calls, ['thread/read', 'thread/read', 'thread/read', 'turn/start']);
+  assert.deepEqual(p.state(), { cursor: b.cursor });
+  p.stage(page(b.cursor + 1), 'codex');
+  assert.equal(p.state().whenIdle, undefined);
 });
