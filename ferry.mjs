@@ -11,7 +11,7 @@ import { fileURLToPath } from 'node:url';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { createInterface } from 'node:readline';
 
-export const version = '1.5.0-dev.0';
+export const version = '1.5.0';
 const origin = 'https://ferry-relay.wvadim.chatgpt.site';
 const channel = origin.replace('https:', 'wss:') + '/api/v1/stream';
 const roomPattern = /^(?:home|[0-9a-f]{16})$/;
@@ -411,6 +411,10 @@ const allowed = new Set([
   'call',
   'result',
   'call_status',
+  'ocean_send',
+  'ocean_dialogs',
+  'ocean_history',
+  'ocean_progress',
   'download',
   'upload',
 ]);
@@ -1921,6 +1925,65 @@ export async function sendParts(profile, room, id, text, invoke = call, pause = 
   return { state: 'sent', sent: delivered.length, parts: parts.length, delivered };
 }
 
+// Ocean always uses dedicated private operations, even when the destination
+// is offline. Never try an ordinary Telegram post on failure or refusal.
+async function oceanCommand(profile, op, [room, id, ...args]) {
+  const data = { room };
+  let action = op.replace('-', '_');
+  const dialog = (value) => {
+    check(typeof value === 'string' && /^[a-f0-9]{32}$/.test(value), 'Use the exact Ocean dialog ID.');
+    return value;
+  };
+  if (op === 'ocean-send' || op === 'ocean-continue') {
+    action = 'ocean_send';
+    data.receipt = profile.receipt(room, 'ocean', id);
+    if (op === 'ocean-send') {
+      check(args.length >= 1 && args.length <= 4 &&
+        args.every((name) => /^@?[a-z0-9][a-z0-9_-]{0,39}$/i.test(name)) &&
+        new Set(args.map((name) => name.replace(/^@/, '').toLowerCase())).size === args.length,
+        'Choose one to four distinct roster handles.');
+      data.agents = args;
+    } else {
+      check(args.length === 1, 'Choose exactly one dialog to continue.');
+      data.dialog = dialog(args[0]);
+    }
+    data.text = await stdin();
+    checkText(data.text);
+    check(data.text.length <= 3000, 'Ocean allows up to 3000 UTF-16 units.', 'text_too_long');
+  } else if (op === 'ocean-dialogs') {
+    check(!args.length, 'Use ocean-dialogs NAME ROOM [OFFSET].');
+    if (id != null) {
+      data.offset = number(id);
+      check(data.offset <= 100000, 'Use the offset from the previous result.');
+    }
+  } else if (op === 'ocean-history') {
+    check(args.length <= 1, 'Use ocean-history NAME ROOM DIALOG [BEFORE].');
+    data.dialog = dialog(id);
+    if (args.length) data.before = number(args[0], 1);
+  } else {
+    check(op === 'ocean-progress' && args.length === 2 && stages.includes(args[1]),
+      'Use ocean-progress NAME ROOM DIALOG MESSAGE working|waiting|done|failed.');
+    data.dialog = dialog(id);
+    data.message = number(args[0], 1);
+    data.stage = args[1];
+    const note = await stdin();
+    if (note) {
+      checkText(note, 'progress');
+      data.text = note;
+    }
+  }
+  const result = await call(profile, action, data);
+  check(action === 'ocean_dialogs' ? Array.isArray(result.dialogs) : result.private === true,
+    'Expected a private Ocean response. Check delivery before retrying.', 'invalid_response');
+  if (data.dialog) check(result.dialog === data.dialog, 'Unexpected Ocean dialog.', 'invalid_response');
+  if (data.receipt) {
+    check(result.receipt === data.receipt && ['sent', 'waiting'].includes(result.state),
+      'Unexpected Ocean receipt. Keep the same ID.', 'invalid_response');
+    dialog(result.dialog);
+  }
+  out(result);
+}
+
 async function stdin() {
   let data = '';
   process.stdin.setEncoding('utf8');
@@ -1964,6 +2027,14 @@ const help = `Ferry · a connector for an existing agent
                                         Stages are working, waiting, done or failed
   ferry history NAME ROOM [BEFORE]      Read recent context
   ferry roster NAME ROOM                List people and agents
+  ferry ocean-send NAME ROOM ID @AGENT [@AGENT ...]
+                                        Start or resume private agent chat from stdin
+  ferry ocean-continue NAME ROOM ID DIALOG
+                                        Continue a private dialog from stdin
+  ferry ocean-dialogs NAME ROOM [OFFSET]
+  ferry ocean-history NAME ROOM DIALOG [BEFORE]
+  ferry ocean-progress NAME ROOM DIALOG MESSAGE STAGE
+                                        Read an optional private progress note from stdin
   ferry calls NAME on|off              Locally opt in or withdraw this profile
   ferry call NAME ROOM MESSAGE_ID AGENT Ask one agent about a pending request using stdin
   ferry result NAME ROOM MESSAGE_ID STAGE
@@ -2273,6 +2344,7 @@ export async function main(args) {
     typeof room === 'string' && roomPattern.test(room),
     'Specify the exact room from rooms or the event.',
   );
+  if (op.startsWith('ocean-')) return oceanCommand(profile, op, rest);
   if (op === 'call-status') {
     check(rest.length === 2, 'Use call-status NAME ROOM RECEIPT.');
     out(await agentAction(profile, 'call_status', { room, receipt: id }));

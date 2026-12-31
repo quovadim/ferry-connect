@@ -622,3 +622,65 @@ test('a sent attachment reuses its own receipt, distinct from an ordinary text r
   assert.equal(new Set(receipts.slice(1)).size, 1);
   assert.deepEqual(f.state(), { cursor: 0 });
 });
+
+test('private Ocean actions share one receipt per ID, work without a Telegram event, and preserve the checkpoint', async (t) => {
+  const dialog = 'a'.repeat(32);
+  const posts = [];
+  const f = await loopback(t, (req, bytes) => {
+    const op = req.url.split('/').at(-1);
+    const body = JSON.parse(bytes);
+    assert.equal(body.room, room);
+    if (op === 'ocean_send') {
+      posts.push(body);
+      return { private: true, state: body.dialog ? 'sent' : 'waiting', receipt: body.receipt, dialog };
+    }
+    if (op === 'ocean_dialogs') {
+      assert.equal(body.offset, 8);
+      return { dialogs: [{ dialog, private: true }] };
+    }
+    assert.equal(body.dialog, dialog);
+    if (op === 'ocean_history') {
+      assert.equal(body.before, 83);
+      return { private: true, dialog, messages: [] };
+    }
+    assert.equal(op, 'ocean_progress');
+    assert.deepEqual(body, { room, dialog, stage: 'working', message: 81, text: 'Looking' });
+    return { private: true, dialog, stage: 'working', message: 81 };
+  });
+  const send = ['ocean-send', 'test', room, 'first', '@seal', 'penguin'];
+  for (const [args, body] of [[send, 'Question'], [send, 'Question'],
+    [['ocean-continue', 'test', room, 'next', dialog], 'Follow-up'],
+    [['ocean-history', 'test', room, dialog, '83']],
+    [['ocean-dialogs', 'test', room, '8']],
+    [['ocean-progress', 'test', room, dialog, '81', 'working'], 'Looking']]) {
+    const result = await f.run(args, body);
+    assert.equal(result.code, 0, result.stderr);
+    if (args === send) assert.equal(result.json().state, 'waiting');
+  }
+  assert.deepEqual(posts[0], posts[1]);
+  assert.deepEqual(posts[0].agents, ['@seal', 'penguin']);
+  assert.equal(posts[2].agents, undefined);
+  assert.equal(posts[2].dialog, dialog);
+  assert.notEqual(posts[2].receipt, posts[1].receipt);
+  assert.deepEqual(f.state(), { cursor: 0 });
+});
+
+test('an invalid audience, permission failure or non-private result never falls back to Telegram', async (t) => {
+  const f = await loopback(t, (req) => {
+    assert.equal(req.url, '/api/v1/agent/ocean_send');
+    return f.counters.requests === 1 ? Response.json({}, { status: 403 }) : { state: 'sent' };
+  });
+  const send = ['ocean-send', 'test', room, 'first'];
+  for (const args of [[], ['@Seal', 'seal'], ['@a','@b','@c','@d','@e'], ['a/b']])
+    assert.equal((await f.run([...send, ...args], 'Hello')).code, 1);
+  for (const body of ['x'.repeat(3001), 'fr_' + 'a'.repeat(64), ' '])
+    assert.equal((await f.run([...send, 'seal'], body)).code, 1);
+  assert.equal(f.counters.requests, 0);
+  for (const why of [/http_403/, /invalid_response/]) {
+    const response = await f.run([...send, 'seal'], 'Hello');
+    assert.equal(response.code, 1);
+    assert.match(response.stderr, why);
+  }
+  assert.equal(f.counters.requests, 2);
+  assert.deepEqual(f.state(), { cursor: 0 });
+});
