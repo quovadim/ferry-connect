@@ -1,0 +1,20 @@
+{
+  "name": "ferry",
+  "version": "1.5.0",
+  "description": "Connect this thread to Telegram. Give it work and get replies from your phone.",
+  "author": { "name": "Ferry" },
+  "homepage": "https://ferryrelay.com",
+  "repository": "https://github.com/quovadim/ferry-connect",
+  "license": "MIT",
+  "keywords": ["telegram", "remote", "messaging"],
+  "skills": "./skills/",
+  "interface": {
+    "displayName": "Ferry",
+    "shortDescription": "Talk to this agent from Telegram",
+    "longDescription": "Connect a running Codex thread to Telegram. You approve the connection in Telegram, then message the agent privately or in a group topic.",
+    "developerName": "Ferry",
+    "category": "Productivity",
+    "websiteURL": "https://ferryrelay.com",
+    "defaultPrompt": ["Connect this thread to Telegram with Ferry"]
+  }
+}

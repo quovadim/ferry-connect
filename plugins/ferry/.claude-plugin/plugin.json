@@ -1,0 +1,11 @@
+{
+  "name": "ferry",
+  "displayName": "Ferry",
+  "version": "1.5.0",
+  "description": "Connect this session to Telegram. Give it work and get replies from your phone.",
+  "author": { "name": "Ferry" },
+  "homepage": "https://ferryrelay.com",
+  "repository": "https://github.com/quovadim/ferry-connect",
+  "license": "MIT",
+  "keywords": ["telegram", "remote", "messaging"]
+}

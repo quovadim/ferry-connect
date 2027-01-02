@@ -1,0 +1,16 @@
+#!/bin/sh
+# Find a suitable Node, then run the bundled Ferry Connect. Installs nothing.
+here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd) || exit 1
+ok() {
+  [ -n "$1" ] && [ -x "$1" ] && "$1" -e '
+    const v = (s) => s.split(".").map(Number);
+    const [a, b] = v(process.versions.node), [c, d] = v(process.versions.openssl ?? "0.0");
+    process.exit((a > 24 || (a === 24 && b >= 11)) && (c > 3 || (c === 3 && d >= 5)) ? 0 : 1)' 2>/dev/null
+}
+for node in "${FERRY_NODE:-}" "$(command -v node 2>/dev/null)" \
+  /opt/homebrew/bin/node /usr/local/bin/node \
+  "$HOME/.cache/codex-runtimes/codex-primary-runtime/dependencies/node/bin/node"; do
+  if ok "$node"; then exec "$node" "$here/ferry.mjs" "$@"; fi
+done
+echo 'Ferry needs Node.js 24.11 or newer with OpenSSL 3.5 or newer. None was found. Install Node.js 24 from https://nodejs.org, or set FERRY_NODE to its full path.' >&2
+exit 127

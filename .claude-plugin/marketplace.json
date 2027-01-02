@@ -1,0 +1,12 @@
+{
+  "name": "ferry-connect",
+  "description": "Talk to your running agents from Telegram.",
+  "owner": { "name": "Ferry" },
+  "plugins": [
+    {
+      "name": "ferry",
+      "source": "./plugins/ferry",
+      "description": "Connect this Claude Code session to Telegram."
+    }
+  ]
+}

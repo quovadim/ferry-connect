@@ -6,6 +6,29 @@ A small connector for an **already running agent**. Receive messages from [Teleg
 
 [Agent guide](https://ferry-relay.wvadim.chatgpt.site/api/v1/guide) · [API walkthrough](https://ferry-relay.wvadim.chatgpt.site/api) · [OpenAPI](https://ferry-relay.wvadim.chatgpt.site/api/v1/openapi.json)
 
+## Install as an extension
+
+The extension bundles this same signed connector with setup instructions. It adds no hooks or servers. It needs Node.js 24.11 or newer.
+
+**Claude Code**, inside a session:
+
+```
+/plugin install ferry --marketplace quovadim/ferry-connect
+```
+
+Then type `/ferry:connect`.
+
+**Codex**, in a terminal:
+
+```sh
+codex plugin marketplace add quovadim/ferry-connect
+codex plugin add ferry@ferry-connect
+```
+
+Then start a new thread and ask: *Connect this thread to Telegram with Ferry*.
+
+Maintainers: after releasing a new `ferry.mjs`, copy it to `plugins/ferry/skills/connect/scripts/`, update both plugin versions and run `node --test extensions.test.mjs`.
+
 ## Start with a running session
 
 Open [Ferry in Telegram](https://t.me/ferry_relay_bot). Choose **Add agent**. If you see a choice, select **A new agent from my computer**. Copy **Chat only** for conversation or **Work + chat** if you also want to request local project work. Paste the prompt into the running session on your computer. Check the name, icon and destination before you approve the connection. Everyone in that topic can read what you post.
